@@ -168,7 +168,10 @@ export async function stopStreamAPI(
   return res.json();
 }
 
-/** 批量保存消息（覆盖该会话的所有消息，含全部分支） */
+/**
+ * 批量保存消息（覆盖该会话的所有消息，含全部分支）。
+ * 聊天热路径已改由后端 /api/chat upsert，请勿在流式链路调用。
+ */
 export async function saveMessagesAPI(
   sessionId: string,
   messages: ChatMessage[],

@@ -1,4 +1,4 @@
-import { create } from "zustand";
+﻿import { create } from "zustand";
 import type {
   ChatMessage,
   ChatSession,
@@ -13,14 +13,12 @@ import {
   deleteSessionAPI,
   renameSessionAPI,
   fetchMessages,
-  saveMessagesAPI,
   updatePauseStateAPI,
   updateActiveLeafAPI,
   stopStreamAPI,
 } from "@/api/chat";
 import { devtools } from "zustand/middleware";
 import {
-  buildChatHistory,
   contentBlocksToPlainText,
   getCurrentRoundUserMessage,
 } from "@/utils/chatHistory";
@@ -51,10 +49,6 @@ const resumeEventCounts = new Map<string, number>();
 /** 当前流式会话的实时事件计数 */
 const streamEventCounts = new Map<string, number>();
 
-/** 流式中节流落库时间戳 */
-const lastPersistAt = new Map<string, number>();
-const PERSIST_INTERVAL_MS = 2500;
-
 /** 每个会话的流式世代：防止旧 sendMessage finally 踩踏 resume */
 const streamEpochs = new Map<string, number>();
 function bumpStreamEpoch(sessionId: string): number {
@@ -68,19 +62,6 @@ function getStreamEpoch(sessionId: string): number {
 
 let idCounter = 0;
 const generateId = (prefix: string) => `${prefix}_${++idCounter}_${Date.now()}`;
-
-function scheduleThrottledPersist(
-  getState: () => ChatStoreState,
-  sessionId: string,
-) {
-  const now = Date.now();
-  const last = lastPersistAt.get(sessionId) || 0;
-  if (now - last < PERSIST_INTERVAL_MS) return;
-  lastPersistAt.set(sessionId, now);
-
-  // 仅节流落半成品消息；pause 元数据留给 stop_stream / SSE 收尾再写
-  void getState().persistMessages(sessionId);
-}
 
 // ==================== Store 类型 ====================
 
@@ -119,7 +100,10 @@ interface ChatStoreState {
     thinkingStages: ThinkingStage[],
     isStreaming: boolean,
   ) => void;
-  /** 将内存中的消息持久化到后端 */
+  /**
+   * 消息落库已改由后端 /chat 负责；保留 no-op 避免旧调用点崩溃。
+   * @deprecated 勿在热路径调用全量覆盖保存
+   */
   persistMessages: (sessionId: string) => Promise<void>;
 
   // ---- 流式控制 ----
@@ -245,8 +229,8 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
             streamFailed: s.streamFailed,
             pausedAssistantId:
               s.pausedAssistantId || lastAssistant?.id,
-            pausedParentMessageId:
-              s.pausedParentMessageId || userMsg?.id,
+            pausedUserMessageId:
+              s.pausedUserMessageId || userMsg?.id,
             pausedMessage: s.pausedMessage || userMsg?.content,
           };
         }),
@@ -303,21 +287,11 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }
   },
 
-  // ---- 持久化消息 ----
+  // ---- 持久化消息（已迁至后端 chat upsert；此处 no-op） ----
 
-  persistMessages: async (sessionId: string) => {
-    const session = get().getSession(sessionId);
-    if (!session || session.messages.length === 0) return;
-
-    try {
-      await saveMessagesAPI(
-        sessionId,
-        session.messages,
-        session.activeLeafId ?? null,
-      );
-    } catch (err) {
-      console.error("[store] 持久化消息失败:", err);
-    }
+  persistMessages: async (_sessionId: string) => {
+    // 方案 B：user/assistant 由 POST /api/chat 与流式节流写入 MySQL，
+    // 前端禁止再走 DELETE 全表 + 重插，以免抹掉旁支。
   },
 
   // ---- 会话 CRUD ----
@@ -488,11 +462,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         };
       }),
     }));
-
-    // 流式过程中节流落库，刷新后可恢复半成品
-    if (isStreaming) {
-      scheduleThrottledPersist(get, sessionId);
-    }
   },
   // ---- 流式控制 ----
   sendMessage: async (
@@ -507,33 +476,24 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     const epoch = bumpStreamEpoch(sessionId);
     const localId = generateId("msg");
     const reuseUser = options?.reuseUser;
-    const parentMessageId = reuseUser?.id ?? generateId("msg");
+    const userMessageId = reuseUser?.id ?? generateId("msg");
 
-    // history 只用 active path（编辑重问：路径止于新 user 的 parent）
-    const historyLeafId = reuseUser
+    // 上一跳叶子：后端据此查库拼 history（勿再上传 20 条）
+    const previousMessageId = reuseUser
       ? (reuseUser.parentId ?? null)
       : (session.activeLeafId ?? null);
-    const history = buildChatHistory(
-      historyLeafId
-        ? getActivePath(session.messages, historyLeafId)
-        : [],
-    );
 
     const isFirstUser =
       !reuseUser &&
       session.messages.filter((m) => m.role === "user").length === 0;
 
-    const userParentId = reuseUser
-      ? (reuseUser.parentId ?? null)
-      : (session.activeLeafId ?? null);
-
     const userMsg: ChatMessage = reuseUser ?? {
-      id: parentMessageId,
+      id: userMessageId,
       role: "user",
       content,
       createdAt: Date.now(),
-      parentId: userParentId,
-      siblingGroupId: parentMessageId,
+      parentId: previousMessageId,
+      siblingGroupId: userMessageId,
       versionIndex: 0,
     };
     const assistantMsg: ChatMessage = {
@@ -544,7 +504,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       thinkingStages: [],
       isStreaming: true,
       createdAt: Date.now(),
-      parentId: parentMessageId,
+      parentId: userMessageId,
       siblingGroupId: localId,
       versionIndex: 0,
     };
@@ -564,7 +524,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           streamFailed: false,
           pausedMessage: content,
           pausedAssistantId: localId,
-          pausedParentMessageId: parentMessageId,
+          pausedUserMessageId: userMessageId,
           updatedAt: Date.now(),
         };
       }),
@@ -636,12 +596,15 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           body: JSON.stringify({
             message: content,
             sessionId,
-            history: attempt === 0 ? history : undefined,
+            previousMessageId,
             resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
             messageId: localId,
-            parentMessageId,
+            userMessageId,
             assistantPrefix: assistantPrefix || undefined,
             skillsPrompt,
+            userCreatedAt: userMsg.createdAt,
+            siblingGroupId: userMsg.siblingGroupId || userMessageId,
+            versionIndex: userMsg.versionIndex ?? 0,
           }),
           signal: controller.signal,
         });
@@ -689,7 +652,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
                     streamFailed: false,
                     pausedMessage: content,
                     pausedAssistantId: localId,
-                    pausedParentMessageId: parentMessageId,
+                    pausedUserMessageId: userMessageId,
                     resumeEventCount: sseEventCount,
                   }
                 : s,
@@ -713,7 +676,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
                     isStreaming: false,
                     pausedMessage: content,
                     pausedAssistantId: localId,
-                    pausedParentMessageId: parentMessageId,
+                    pausedUserMessageId: userMessageId,
                     resumeEventCount: sseEventCount,
                   }
                 : s,
@@ -739,7 +702,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
                     isPaused: true,
                     pausedMessage: content,
                     pausedAssistantId: localId,
-                    pausedParentMessageId: parentMessageId,
+                    pausedUserMessageId: userMessageId,
                     resumeEventCount: sseEventCount,
                   }
                 : s,
@@ -766,8 +729,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         thinkingStages,
         false,
       );
-      get().persistMessages(sessionId);
-      lastPersistAt.delete(sessionId);
 
       if (!failed && !paused) {
         updatePauseStateAPI(sessionId, {
@@ -816,7 +777,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           streamFailed: false,
           pausedMessage,
           pausedAssistantId: messageId ?? s.pausedAssistantId,
-          pausedParentMessageId: userMsg?.id ?? s.pausedParentMessageId,
+          pausedUserMessageId: userMsg?.id ?? s.pausedUserMessageId,
           resumeEventCount: count,
         };
       }),
@@ -840,8 +801,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         console.error("[store] stop_stream 失败:", err);
       }
     }
-    // 立刻落库半成品，避免刷新/重试时 DB 只有 user、找不到 assistant
-    void get().persistMessages(sessionId);
+    // 半成品由后端 stop_stream / 流收尾 upsert，前端不再全量覆盖落库
   },
 
   resumeStreaming: async (sessionId: string) => {
@@ -885,8 +845,8 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
     const localId = assistantMsg.id;
     const path = getActivePath(fresh.messages, fresh.activeLeafId || localId);
-    const parentMessageId =
-      fresh.pausedParentMessageId ||
+    const userMessageId =
+      fresh.pausedUserMessageId ||
       getCurrentRoundUserMessage(path)?.id;
     const message =
       fresh.pausedMessage ||
@@ -976,12 +936,11 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
     const blockIdMap = rebuildBlockIdMap(contentBlocks);
     const assistantPrefix = contentBlocksToPlainText(contentBlocks);
-    // continue 的 history：当前路径上去掉本轮 assistant
-    const history = buildChatHistory(
-      getActivePath(fresh.messages, fresh.activeLeafId || localId).filter(
-        (m) => m.id !== localId,
-      ),
-    );
+    // 本轮 user 的上一跳：后端查库拼 history（不含本轮 user）
+    const previousMessageId =
+      (userMessageId
+        ? fresh.messages.find((m) => m.id === userMessageId)?.parentId
+        : null) ?? null;
 
     const skillsPrompt =
       composeSkillPrompt(fresh.selectedSkillIds) || undefined;
@@ -996,10 +955,10 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           messageId: localId,
           fallback_to_resume: true,
           message,
-          parentMessageId,
+          userMessageId,
+          previousMessageId,
           assistantPrefix: assistantPrefix || undefined,
           resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
-          history,
           skillsPrompt,
         }),
         signal: controller.signal,
@@ -1101,8 +1060,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           thinkingStages,
           false,
         );
-        get().persistMessages(sessionId);
-        lastPersistAt.delete(sessionId);
         if (!stillExists.streamFailed && !stillExists.isPaused) {
           updatePauseStateAPI(sessionId, {
             isPaused: false,
@@ -1148,7 +1105,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }
     streamEventCounts.delete(sessionId);
     resumeEventCounts.delete(sessionId);
-    lastPersistAt.delete(sessionId);
     bumpStreamEpoch(sessionId);
 
     const siblingGroupId = edited.siblingGroupId || edited.id;
@@ -1180,21 +1136,20 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           streamFailed: false,
           pausedMessage: undefined,
           pausedAssistantId: undefined,
-          pausedParentMessageId: undefined,
+          pausedUserMessageId: undefined,
           resumeEventCount: undefined,
           updatedAt: Date.now(),
         };
       }),
     }));
 
-    await get().persistMessages(sessionId);
     updatePauseStateAPI(sessionId, {
       isPaused: false,
       pausedMessage: null,
       resumeEventCount: null,
     }).catch((err) => console.error("[store] 清除暂停状态失败:", err));
 
-    // 复用 sendMessage：只追加 assistant，旧 user 与旁支全部保留
+    // 复用 sendMessage：只追加 assistant；新 user 由后端 /chat upsert
     await get().sendMessage(sessionId, content, { reuseUser: user2 });
   },
 
@@ -1227,8 +1182,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       await updateActiveLeafAPI(sessionId, leafId);
     } catch (err) {
       console.error("[store] 切换版本落库失败:", err);
-      // 仍尝试全量 persist 带上 activeLeafId
-      void get().persistMessages(sessionId);
     }
   },
 
@@ -1240,7 +1193,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }
     streamEventCounts.delete(sessionId);
     resumeEventCounts.delete(sessionId);
-    lastPersistAt.delete(sessionId);
     set((state) => ({
       sessions: state.sessions.map((s) =>
         s.id === sessionId
@@ -1251,13 +1203,12 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
               streamFailed: false,
               pausedMessage: undefined,
               pausedAssistantId: undefined,
-              pausedParentMessageId: undefined,
+              pausedUserMessageId: undefined,
               resumeEventCount: undefined,
             }
           : s,
       ),
     }));
-    get().persistMessages(sessionId);
     updatePauseStateAPI(sessionId, {
       isPaused: false,
       pausedMessage: null,

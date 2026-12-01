@@ -174,7 +174,7 @@ export interface ChatSession {
   /** 暂停/中断时的 assistant 消息 id（产品级 continue） */
   pausedAssistantId?: string;
   /** 暂停/中断时的 user 消息 id */
-  pausedParentMessageId?: string;
+  pausedUserMessageId?: string;
   /** 当前展示路径的叶子消息 id（通常是该分支最新 assistant） */
   activeLeafId?: string | null;
   /** 本会话勾选的 Skill id 列表 */

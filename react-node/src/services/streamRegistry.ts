@@ -1,5 +1,5 @@
-import type { ChatHistoryMessage } from './deepseekService.js';
 import type { SSEEvent } from './aiService.js';
+import type { ContentBlock, ThinkingStage } from './streamContentAccum.js';
 
 export type PushEventFn = (event: SSEEvent | string) => void;
 export type EndFn = () => void;
@@ -7,9 +7,10 @@ export type EndFn = () => void;
 export interface ActiveStreamEntry {
   sessionId: string;
   messageId: string;
-  parentMessageId?: string;
+  userMessageId?: string;
+  /** 本轮 user 之前的叶子，用于查库拼 history */
+  previousMessageId?: string | null;
   userMessage: string;
-  history?: ChatHistoryMessage[];
   useMock: boolean;
   /** 本轮 Skill 规范（续写需保持一致） */
   skillsPrompt?: string;
@@ -19,19 +20,26 @@ export interface ActiveStreamEntry {
   end: EndFn;
   accumulatedText: string;
   eventCount: number;
+  contentBlocks: ContentBlock[];
+  thinkingStages: ThinkingStage[];
+  blockIdMap: Map<string, number>;
+  /** 半成品落库节流 */
+  lastPersistAt: number;
 }
 
-/** 暂停后保留的半成品，供 continue 使用 */
+/** 暂停后保留的半成品，供 continue 使用（不再存 history 数组） */
 export interface StoppedSnapshot {
   sessionId: string;
   messageId: string;
-  parentMessageId?: string;
+  userMessageId?: string;
+  previousMessageId?: string | null;
   userMessage: string;
-  history?: ChatHistoryMessage[];
   useMock: boolean;
   skillsPrompt?: string;
   accumulatedText: string;
   eventCount: number;
+  contentBlocks: ContentBlock[];
+  thinkingStages: ThinkingStage[];
   stoppedAt: number;
 }
 
@@ -43,13 +51,24 @@ const activeStreams = new Map<string, ActiveStreamEntry>();
 const stoppedSnapshots = new Map<string, StoppedSnapshot>();
 
 export function registerStream(
-  entry: Omit<ActiveStreamEntry, 'stopRequested' | 'accumulatedText' | 'eventCount'> & {
+  entry: Omit<
+    ActiveStreamEntry,
+    | 'stopRequested'
+    | 'accumulatedText'
+    | 'eventCount'
+    | 'contentBlocks'
+    | 'thinkingStages'
+    | 'blockIdMap'
+    | 'lastPersistAt'
+  > & {
     accumulatedText?: string;
     eventCount?: number;
+    contentBlocks?: ContentBlock[];
+    thinkingStages?: ThinkingStage[];
+    blockIdMap?: Map<string, number>;
   },
 ): ActiveStreamEntry {
   const key = streamKey(entry.sessionId, entry.messageId);
-  // 同 key 若已有活动流，先请求停止旧流
   const existing = activeStreams.get(key);
   if (existing) {
     existing.stopRequested = true;
@@ -61,9 +80,12 @@ export function registerStream(
     stopRequested: false,
     accumulatedText: entry.accumulatedText ?? '',
     eventCount: entry.eventCount ?? 0,
+    contentBlocks: entry.contentBlocks ?? [],
+    thinkingStages: entry.thinkingStages ?? [],
+    blockIdMap: entry.blockIdMap ?? new Map(),
+    lastPersistAt: 0,
   };
   activeStreams.set(key, full);
-  // 开始新流时清掉旧 snapshot，避免误用过期半成品
   stoppedSnapshots.delete(key);
   return full;
 }
@@ -105,7 +127,6 @@ export function setStreamEventCount(
   entry.eventCount = count;
 }
 
-/** 请求停止活动流；返回是否找到活动流 */
 export function requestStop(
   sessionId: string,
   messageId: string,
@@ -121,13 +142,15 @@ export function saveStoppedSnapshot(entry: ActiveStreamEntry): StoppedSnapshot {
   const snap: StoppedSnapshot = {
     sessionId: entry.sessionId,
     messageId: entry.messageId,
-    parentMessageId: entry.parentMessageId,
+    userMessageId: entry.userMessageId,
+    previousMessageId: entry.previousMessageId,
     userMessage: entry.userMessage,
-    history: entry.history,
     useMock: entry.useMock,
     skillsPrompt: entry.skillsPrompt,
     accumulatedText: entry.accumulatedText,
     eventCount: entry.eventCount,
+    contentBlocks: entry.contentBlocks.map((b) => ({ ...b })),
+    thinkingStages: entry.thinkingStages.map((s) => ({ ...s })),
     stoppedAt: Date.now(),
   };
   stoppedSnapshots.set(streamKey(entry.sessionId, entry.messageId), snap);

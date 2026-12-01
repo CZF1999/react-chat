@@ -14,12 +14,28 @@ import {
   appendStreamText,
   bumpStreamEventCount,
   clearStoppedSnapshot,
+  getActiveStream,
   getStoppedSnapshot,
   registerStream,
   requestStop,
   unregisterStream,
 } from '../services/streamRegistry.js';
+import {
+  applySseEventToAccum,
+  plainTextFromBlocks,
+  rebuildBlockIdMap,
+  type ContentBlock,
+  type ThinkingStage,
+} from '../services/streamContentAccum.js';
+import {
+  buildHistoryFromLeaf,
+  getMessageById,
+  updateSessionLeaf,
+  upsertMessage,
+} from '../services/messageStore.js';
 import db from '../db.js';
+
+const PERSIST_INTERVAL_MS = 2500;
 
 const router = Router();
 
@@ -99,24 +115,69 @@ async function updateSessionPause(
   }
 }
 
+async function persistAssistantFromEntry(
+  sessionId: string,
+  messageId: string,
+  userMessageId: string | undefined,
+): Promise<void> {
+  const entry = getActiveStream(sessionId, messageId);
+  if (!entry) return;
+  const content =
+    entry.accumulatedText || plainTextFromBlocks(entry.contentBlocks);
+  await upsertMessage({
+    id: messageId,
+    sessionId,
+    role: 'assistant',
+    content,
+    contentBlocks: entry.contentBlocks.length ? entry.contentBlocks : undefined,
+    thinkingStages: entry.thinkingStages.length
+      ? entry.thinkingStages
+      : undefined,
+    createdAt: Date.now(),
+    parentId: userMessageId ?? null,
+    siblingGroupId: messageId,
+    versionIndex: 0,
+  });
+  entry.lastPersistAt = Date.now();
+}
+
 function wrapTrackedPush(
   sessionId: string,
   messageId: string,
+  userMessageId: string | undefined,
   pushEvent: (event: SSEEvent | string) => void,
 ): (event: SSEEvent | string) => void {
   return (event) => {
-    if (typeof event !== 'string') {
-      if (event.type === 'text' && event.data && 'content' in event.data) {
-        appendStreamText(
-          sessionId,
-          messageId,
-          (event.data as { content: string }).content || '',
-        );
-      }
-      // incomplete 不计入；收尾 done 走 raw pushEvent（见 stop 分支）
-      if (event.type !== 'incomplete') {
+    const entry = getActiveStream(sessionId, messageId);
+    if (entry) {
+      applySseEventToAccum(
+        event,
+        entry.contentBlocks,
+        entry.thinkingStages,
+        entry.blockIdMap,
+      );
+      if (typeof event !== 'string') {
+        if (event.type === 'text' && event.data && 'content' in event.data) {
+          appendStreamText(
+            sessionId,
+            messageId,
+            (event.data as { content: string }).content || '',
+          );
+        }
+        if (event.type !== 'incomplete') {
+          bumpStreamEventCount(sessionId, messageId);
+        }
+      } else {
+        appendStreamText(sessionId, messageId, event);
         bumpStreamEventCount(sessionId, messageId);
       }
+
+      const now = Date.now();
+      if (now - entry.lastPersistAt >= PERSIST_INTERVAL_MS) {
+        void persistAssistantFromEntry(sessionId, messageId, userMessageId);
+      }
+    } else if (typeof event !== 'string' && event.type !== 'incomplete') {
+      bumpStreamEventCount(sessionId, messageId);
     }
     pushEvent(event);
   };
@@ -213,7 +274,7 @@ async function pushDeepSeekStream(options: {
   assistantPrefix?: string;
   skillsPrompt?: string;
   messageId?: string;
-  parentMessageId?: string;
+  userMessageId?: string;
   isAborted: () => boolean;
   signal: AbortSignal;
   pushEvent: (event: SSEEvent | string) => void;
@@ -225,14 +286,14 @@ async function pushDeepSeekStream(options: {
     assistantPrefix,
     skillsPrompt,
     messageId,
-    parentMessageId,
+    userMessageId,
     isAborted,
     signal,
     pushEvent,
   } = options;
 
   console.log(
-    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0} prefixLen=${assistantPrefix?.length ?? 0} skills=${skillsPrompt ? 'yes' : 'no'} messageId=${messageId || '-'} parent=${parentMessageId || '-'}`,
+    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0} prefixLen=${assistantPrefix?.length ?? 0} skills=${skillsPrompt ? 'yes' : 'no'} messageId=${messageId || '-'} userMessageId=${userMessageId || '-'}`,
   );
 
   try {
@@ -276,8 +337,9 @@ type RunStreamOptions = {
   message: string;
   sessionId: string;
   messageId: string;
-  parentMessageId?: string;
-  history?: ChatHistoryMessage[];
+  userMessageId?: string;
+  /** 本轮 user 之前的叶子；后端据此查库拼 history */
+  previousMessageId?: string | null;
   assistantPrefix?: string;
   skillsPrompt?: string;
   resumeFrom?: number;
@@ -287,6 +349,13 @@ type RunStreamOptions = {
   /** continue 时带入已有半成品计数/前缀 */
   initialAccumulatedText?: string;
   initialEventCount?: number;
+  initialContentBlocks?: ContentBlock[];
+  initialThinkingStages?: ThinkingStage[];
+  /** 是否在开流时写入本轮 user（continue 为 false） */
+  persistUser?: boolean;
+  userCreatedAt?: number;
+  userSiblingGroupId?: string;
+  userVersionIndex?: number;
 };
 
 async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
@@ -294,8 +363,8 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
     message,
     sessionId,
     messageId,
-    parentMessageId,
-    history,
+    userMessageId,
+    previousMessageId = null,
     assistantPrefix,
     skillsPrompt,
     resumeFrom,
@@ -304,7 +373,56 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
     res,
     initialAccumulatedText = '',
     initialEventCount = 0,
+    initialContentBlocks,
+    initialThinkingStages,
+    persistUser = true,
+    userCreatedAt,
+    userSiblingGroupId,
+    userVersionIndex,
   } = options;
+
+  const history = await buildHistoryFromLeaf(sessionId, previousMessageId);
+  console.log(
+    `[chat] history from DB: session=${sessionId} previous=${previousMessageId || '-'} len=${history.length}`,
+  );
+
+  if (persistUser && userMessageId) {
+    await upsertMessage({
+      id: userMessageId,
+      sessionId,
+      role: 'user',
+      content: message,
+      createdAt: userCreatedAt || Date.now(),
+      parentId: previousMessageId ?? null,
+      siblingGroupId: userSiblingGroupId || userMessageId,
+      versionIndex: userVersionIndex ?? 0,
+    });
+  }
+
+  const seedText = initialAccumulatedText || assistantPrefix || '';
+  const starterBlocks: ContentBlock[] =
+    initialContentBlocks && initialContentBlocks.length
+      ? initialContentBlocks.map((b) => ({ ...b }))
+      : seedText
+        ? [{ type: 'text', text: seedText }]
+        : [];
+  const starterThinking: ThinkingStage[] = initialThinkingStages
+    ? initialThinkingStages.map((s) => ({ ...s }))
+    : [];
+
+  await upsertMessage({
+    id: messageId,
+    sessionId,
+    role: 'assistant',
+    content: seedText || plainTextFromBlocks(starterBlocks),
+    contentBlocks: starterBlocks.length ? starterBlocks : undefined,
+    thinkingStages: starterThinking.length ? starterThinking : undefined,
+    createdAt: Date.now(),
+    parentId: userMessageId ?? null,
+    siblingGroupId: messageId,
+    versionIndex: 0,
+  });
+  await updateSessionLeaf(sessionId, messageId);
 
   setupSseHeaders(req, res);
   const { readable, pushEvent, end } = createSseReadable(res);
@@ -315,17 +433,21 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
   const entry = registerStream({
     sessionId,
     messageId,
-    parentMessageId,
+    userMessageId,
+    previousMessageId,
     userMessage: message,
-    history,
     useMock,
     skillsPrompt,
     upstreamAbort,
     pushEvent,
     end,
-    accumulatedText: initialAccumulatedText,
+    accumulatedText: seedText,
     eventCount: initialEventCount,
+    contentBlocks: starterBlocks,
+    thinkingStages: starterThinking,
+    blockIdMap: rebuildBlockIdMap(starterBlocks),
   });
+  entry.lastPersistAt = Date.now();
 
   req.on('aborted', () => {
     clientAborted = true;
@@ -342,7 +464,12 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
   const isAborted = () =>
     entry.stopRequested || clientAborted || Boolean(req.aborted);
 
-  const trackedPush = wrapTrackedPush(sessionId, messageId, pushEvent);
+  const trackedPush = wrapTrackedPush(
+    sessionId,
+    messageId,
+    userMessageId,
+    pushEvent,
+  );
 
   let stopped = false;
   try {
@@ -364,7 +491,7 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
         assistantPrefix,
         skillsPrompt,
         messageId,
-        parentMessageId,
+        userMessageId,
         isAborted,
         signal: upstreamAbort.signal,
         pushEvent: trackedPush,
@@ -372,7 +499,6 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
       stopped = result.stopped;
     }
 
-    // 用户 stop_stream：优雅收尾（HTTP 仍 200）；收尾 done 不计入 eventCount
     if (stopped && entry.stopRequested && !clientAborted) {
       pushEvent({
         type: 'incomplete',
@@ -396,6 +522,7 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
       // ignore
     }
   } finally {
+    await persistAssistantFromEntry(sessionId, messageId, userMessageId);
     const shouldSnapshot = entry.stopRequested && !clientAborted;
     unregisterStream(sessionId, messageId, {
       saveSnapshotIfStopped: shouldSnapshot,
@@ -417,21 +544,27 @@ router.post('/', async (req: Request, res: Response) => {
     sessionId,
     resumeFrom,
     demo,
-    history,
     messageId,
-    parentMessageId,
+    userMessageId,
+    previousMessageId,
     assistantPrefix,
     skillsPrompt,
+    userCreatedAt,
+    siblingGroupId,
+    versionIndex,
   } = req.body as {
     message?: string;
     sessionId?: string;
     resumeFrom?: number;
     demo?: boolean;
-    history?: ChatHistoryMessage[];
     messageId?: string;
-    parentMessageId?: string;
+    userMessageId?: string;
+    previousMessageId?: string | null;
     assistantPrefix?: string;
     skillsPrompt?: string;
+    userCreatedAt?: number;
+    siblingGroupId?: string;
+    versionIndex?: number;
   };
 
   if (!message || typeof message !== 'string' || !message.trim()) {
@@ -451,8 +584,8 @@ router.post('/', async (req: Request, res: Response) => {
     message: trimmed,
     sessionId,
     messageId,
-    parentMessageId,
-    history,
+    userMessageId,
+    previousMessageId: previousMessageId ?? null,
     assistantPrefix,
     skillsPrompt:
       typeof skillsPrompt === 'string' && skillsPrompt.trim()
@@ -462,6 +595,10 @@ router.post('/', async (req: Request, res: Response) => {
     useMock,
     req,
     res,
+    persistUser: true,
+    userCreatedAt,
+    userSiblingGroupId: siblingGroupId,
+    userVersionIndex: versionIndex,
   });
 });
 
@@ -510,8 +647,8 @@ router.post('/continue', async (req: Request, res: Response) => {
     message,
     assistantPrefix,
     resumeFrom,
-    parentMessageId,
-    history,
+    userMessageId,
+    previousMessageId,
     demo,
     skillsPrompt,
   } = req.body as {
@@ -521,8 +658,8 @@ router.post('/continue', async (req: Request, res: Response) => {
     message?: string;
     assistantPrefix?: string;
     resumeFrom?: number;
-    parentMessageId?: string;
-    history?: ChatHistoryMessage[];
+    userMessageId?: string;
+    previousMessageId?: string | null;
     demo?: boolean;
     skillsPrompt?: string;
   };
@@ -551,8 +688,32 @@ router.post('/continue', async (req: Request, res: Response) => {
   const eventCount =
     snap?.eventCount ??
     (useFallback && typeof resumeFrom === 'number' ? resumeFrom : 0);
-  const resolvedParent = snap?.parentMessageId || parentMessageId;
-  const resolvedHistory = snap?.history || history;
+  const resolvedParent = snap?.userMessageId || userMessageId;
+
+  let resolvedPrevious =
+    snap?.previousMessageId !== undefined
+      ? snap.previousMessageId
+      : previousMessageId ?? null;
+  if (resolvedPrevious == null && resolvedParent) {
+    const userRow = await getMessageById(sessionId, resolvedParent);
+    resolvedPrevious = userRow?.parentId ?? null;
+  }
+
+  let initialBlocks = snap?.contentBlocks;
+  let initialThinking = snap?.thinkingStages;
+  if ((!initialBlocks || !initialBlocks.length) && prefix) {
+    const dbAssistant = await getMessageById(sessionId, messageId);
+    if (dbAssistant?.contentBlocks && Array.isArray(dbAssistant.contentBlocks)) {
+      initialBlocks = dbAssistant.contentBlocks as ContentBlock[];
+    }
+    if (
+      dbAssistant?.thinkingStages &&
+      Array.isArray(dbAssistant.thinkingStages)
+    ) {
+      initialThinking = dbAssistant.thinkingStages as ThinkingStage[];
+    }
+  }
+
   const resolvedSkills =
     snap?.skillsPrompt ||
     (typeof skillsPrompt === 'string' && skillsPrompt.trim()
@@ -570,15 +731,15 @@ router.post('/continue', async (req: Request, res: Response) => {
   });
 
   console.log(
-    `[chat:continue] session=${sessionId} messageId=${messageId} prefixLen=${prefix.length} resumeFrom=${eventCount} mock=${useMock} fromSnap=${Boolean(snap)}`,
+    `[chat:continue] session=${sessionId} messageId=${messageId} prefixLen=${prefix.length} resumeFrom=${eventCount} mock=${useMock} fromSnap=${Boolean(snap)} previous=${resolvedPrevious || '-'}`,
   );
 
   await runRegisteredStream({
     message: trimmed,
     sessionId,
     messageId,
-    parentMessageId: resolvedParent,
-    history: resolvedHistory,
+    userMessageId: resolvedParent,
+    previousMessageId: resolvedPrevious,
     assistantPrefix: prefix || undefined,
     skillsPrompt: resolvedSkills,
     resumeFrom: useMock ? eventCount : undefined,
@@ -587,6 +748,9 @@ router.post('/continue', async (req: Request, res: Response) => {
     res,
     initialAccumulatedText: prefix,
     initialEventCount: eventCount,
+    initialContentBlocks: initialBlocks,
+    initialThinkingStages: initialThinking,
+    persistUser: false,
   });
 });
 
