@@ -1,10 +1,17 @@
-import React, { useState, useCallback, useRef, useEffect } from "react";
+import React, { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { useShallow } from "zustand/react/shallow";
 import { useChatStore } from "@/store/useChatStore";
 import { ChatMessageItem } from "@/components/Chat/ChatMessageItem";
 import { ScrollToBottomButton } from "@/components/Chat/ScrollToBottomButton";
+import SkillSelector from "@/components/Chat/SkillSelector";
 import type { ChatMessage } from "@/types/chat";
+import {
+  getActivePath,
+  linkLinearParents,
+  listSiblings,
+  resolveActiveLeafId,
+} from "@/utils/chatBranch";
 
 /** 教育向快捷意图：对齐 JD「推荐 / 生成类交互」 */
 const QUICK_ACTIONS: { label: string; prompt: string }[] = [
@@ -37,6 +44,9 @@ const ChatPanel: React.FC = () => {
     })),
   );
   const sendMessage = useChatStore((s) => s.sendMessage);
+  const editAndResend = useChatStore((s) => s.editAndResend);
+  const switchMessageVersion = useChatStore((s) => s.switchMessageVersion);
+  const setSessionSkills = useChatStore((s) => s.setSessionSkills);
   const stopStreaming = useChatStore((s) => s.stopStreaming);
   const pauseStreaming = useChatStore((s) => s.pauseStreaming);
   const resumeStreaming = useChatStore((s) => s.resumeStreaming);
@@ -48,7 +58,12 @@ const ChatPanel: React.FC = () => {
   const [firstItemIndex, setFirstItemIndex] = useState(0);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
 
-  const messages = session?.messages ?? [];
+  const allMessages = session?.messages ?? [];
+  const messages = useMemo(() => {
+    const bag = linkLinearParents(allMessages);
+    const leaf = resolveActiveLeafId(bag, session?.activeLeafId);
+    return getActivePath(bag, leaf);
+  }, [allMessages, session?.activeLeafId]);
   const isStreaming = session?.isStreaming ?? false;
   const inputValue = session?.draftInput ?? "";
 
@@ -103,15 +118,48 @@ const ChatPanel: React.FC = () => {
 
   const handlePause = useCallback(() => {
     if (activeSessionId) {
-      pauseStreaming(activeSessionId);
+      void pauseStreaming(activeSessionId);
     }
   }, [activeSessionId, pauseStreaming]);
 
   const handleResume = useCallback(() => {
-    if (activeSessionId) {
-      resumeStreaming(activeSessionId);
-    }
+    if (!activeSessionId) return;
+    void resumeStreaming(activeSessionId).catch((err) => {
+      console.error("[ChatPanel] resumeStreaming 失败:", err);
+    });
   }, [activeSessionId, resumeStreaming]);
+
+  const handleEditResend = useCallback(
+    (messageId: string, content: string) => {
+      if (!activeSessionId || isStreaming) return;
+      void editAndResend(activeSessionId, messageId, content).catch((err) => {
+        console.error("[ChatPanel] editAndResend 失败:", err);
+      });
+    },
+    [activeSessionId, isStreaming, editAndResend],
+  );
+
+  const handleSwitchVersion = useCallback(
+    (siblingGroupId: string, versionIndex: number) => {
+      if (!activeSessionId || isStreaming) return;
+      void switchMessageVersion(
+        activeSessionId,
+        siblingGroupId,
+        versionIndex,
+      ).catch((err) => {
+        console.error("[ChatPanel] switchMessageVersion 失败:", err);
+      });
+    },
+    [activeSessionId, isStreaming, switchMessageVersion],
+  );
+
+  const handleSkillsChange = useCallback(
+    (ids: string[]) => {
+      if (!activeSessionId) return;
+      setSessionSkills(activeSessionId, ids);
+    },
+    [activeSessionId, setSessionSkills],
+  );
 
   const handleSubmit = useCallback(
     (e: React.FormEvent) => {
@@ -154,11 +202,13 @@ const ChatPanel: React.FC = () => {
         <h2>{session?.title || "AI 对话"}</h2>
         <span style={{ fontSize: 11, color: "#999" }}>
           {messages.length} 条消息
-          {session?.isPaused
-            ? " · 已暂停"
-            : session?.isReconnecting
-              ? " · 重连中..."
-              : isStreaming && " · 接收中..."}
+          {session?.streamFailed
+            ? " · 生成中断可重试"
+            : session?.isPaused
+              ? " · 已暂停"
+              : session?.isReconnecting
+                ? " · 重连中..."
+                : isStreaming && " · 接收中..."}
         </span>
       </div>
 
@@ -200,14 +250,25 @@ const ChatPanel: React.FC = () => {
             followOutput={atBottom ? "smooth" : false}
             atBottomStateChange={setAtBottom}
             computeItemKey={(_index, msg: ChatMessage) => msg.id}
-            itemContent={(index, msg) => (
-              <ChatMessageItem
-                message={msg}
-                isLast={index === messages.length - 1}
-                isPaused={session?.isPaused}
-                onResume={handleResume}
-              />
-            )}
+            itemContent={(_index, msg) => {
+              const siblings =
+                msg.role === "user" ? listSiblings(allMessages, msg) : [];
+              return (
+                <ChatMessageItem
+                  message={msg}
+                  isLast={msg.id === messages[messages.length - 1]?.id}
+                  isPaused={session?.isPaused}
+                  streamFailed={session?.streamFailed}
+                  isStreaming={session?.isStreaming}
+                  onResume={handleResume}
+                  canEdit={!isStreaming && msg.role === "user"}
+                  onEditResend={handleEditResend}
+                  versionIndex={msg.versionIndex ?? 0}
+                  versionCount={siblings.length || 1}
+                  onSwitchVersion={handleSwitchVersion}
+                />
+              );
+            }}
             increaseViewportBy={{ top: 400, bottom: 400 }}
             style={{ height: "100%" }}
             components={{
@@ -241,23 +302,30 @@ const ChatPanel: React.FC = () => {
 
       {/* 底部输入区域 */}
       <form className="sbsjjc-chat__footer" onSubmit={handleSubmit}>
+        <SkillSelector
+          selectedIds={session?.selectedSkillIds ?? []}
+          onChange={handleSkillsChange}
+          disabled={isStreaming}
+        />
         <div className="sbsjjc-chat__input-wrapper">
           <input
             type="text"
             className="sbsjjc-chat__input"
             placeholder="输入消息... 试试分析销售数据 (Enter 发送)"
-            disabled={isStreaming || !!session?.isPaused}
+            disabled={
+              isStreaming || !!session?.isPaused || !!session?.streamFailed
+            }
             autoComplete="off"
             value={inputValue}
             onChange={handleInputChange}
           />
-          {session?.isPaused ? (
+          {session?.isPaused || session?.streamFailed ? (
             <button
               type="button"
-              className="sbsjjc-chat__stop-btn"
-              onClick={handleStop}
+              className="sbsjjc-chat__send-btn"
+              onClick={handleResume}
             >
-              停止
+              {session?.streamFailed ? "重试本轮" : "继续生成"}
             </button>
           ) : isStreaming ? (
             <>

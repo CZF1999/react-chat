@@ -82,7 +82,7 @@ cms-react-ts/
 │   └── src/
 │       ├── index.ts                       # Express、CORS_ORIGIN、health
 │       ├── db.ts                          # MySQL；失败则无持久化
-│       ├── routes/chat.ts                 # POST /api/chat 双模式 SSE
+│       ├── routes/chat.ts                 # POST /api/chat、/stop_stream、/continue
 │       ├── routes/sessions.ts             # 会话与消息 API
 │       └── services/
 │           ├── deepseekService.ts         # 真模型流式 + 多轮 + 教育 Prompt
@@ -159,7 +159,7 @@ Assistant 消息用 `contentBlocks?: MessageContent[]`；`content` 字符串保�
 
 ### 4.4 会话模型 `ChatSession`
 
-除 messages 外关键字段：`isStreaming`、`draftInput`、`hasMoreOlder`、`isPaused`、`pausedMessage`、`resumeEventCount`（暂停续传，主要服务 mock 事件下标）。
+除 messages 外关键字段：`isStreaming`、`draftInput`、`hasMoreOlder`、`isPaused`、`pausedMessage`、`pausedAssistantId`、`resumeEventCount`（暂停续传游标；继续优先服务端 snapshot）。
 
 **一句话能怎么讲：** 传输层是事件，渲染层是 contentBlocks，会话层是带流式元数据的 Session——三层解耦。
 
@@ -178,7 +178,7 @@ Assistant 消息用 `contentBlocks?: MessageContent[]`；`content` 字符串保�
 | `sessionId` | 会话 id（可选，日志/关联） |
 | `history` | `{ role, content }[]`，多轮上下文（DeepSeek 使用，最近约 20 条） |
 | `demo` | `true` 强制 mock |
-| `resumeFrom` | mock 续传：跳过前 N 个事件 |
+| `resumeFrom` | mock 续传 / continue fallback：跳过前 N 个事件 |
 
 ### 5.2 响应
 
@@ -215,9 +215,9 @@ Assistant 消息用 `contentBlocks?: MessageContent[]`；`content` 字符串保�
 ### 6.2 聊天路由 `routes/chat.ts`
 
 - 设 SSE 头，`Readable` pipe 到响应
-- 客户端 `aborted` → `AbortController.abort()`，中止 DeepSeek fetch
-- **mock**：`generateStream` 得事件数组，按类型 sleep 推送；支持 `resumeFrom`
-- **DeepSeek**：`for await` `streamDeepSeekChat`，边收边推；**不**做事件下标续传
+- 客户端硬停 abort → `req.aborted` 中止 DeepSeek fetch；产品暂停走 `stop_stream` → Registry 停上游 → 推 `incomplete`
+- **mock**：`generateStream` 得事件数组，按类型 sleep 推送；支持 `resumeFrom`（越界 clamp）
+- **DeepSeek**：`for await` `streamDeepSeekChat`，边收边推；continue 用 `assistantPrefix` prefill
 
 ### 6.3 DeepSeek `services/deepseekService.ts`（已实现）
 
@@ -260,22 +260,23 @@ export const API_BASE =
 
 **模块级闭包：**
 
-- `abortControllers: Map<sessionId, AbortController>` — 多路 SSE 物理隔离
+- `abortControllers: Map<sessionId, AbortController>` — 多路 SSE 物理隔离（**强制中断**；产品暂停不 abort）
+- `streamEpochs` — 防旧 send 收尾踩踏 resume
 - `buildChatHistory(messages)` — 取非空、非 streaming 的 user/assistant，最近 20 条
 
 **`sendMessage` 主流程：**
 
 1. 截取 `history`（写入本轮消息之前）
-2. 追加 user + assistant 占位（`isStreaming: true`）
+2. 追加 user + assistant 占位（`isStreaming: true`）；bump `streamEpochs`
 3. `fetch(\`${API_BASE}/chat\`, { body: { message, sessionId, history } })`
-4. 读 ReadableStream，按 `\n\n` 拆事件，`JSON.parse` 后更新对应 session 的 contentBlocks / thinkingStages
-5. 批量 flush，减少 set 次数
-6. `done` 或 abort 后 `persistMessages`
+4. 委托 `consumeChatSSE` 读流、原地改 contentBlocks；约 33ms `flushMessages`
+5. 约 2.5s 只 `persistMessages` 半成品（不再流中软写 pause）
+6. 按 `incomplete` / `aborted` / `prematureEnd` / 正常结束分支；收尾 flush false + persist
 
 **暂停 / 继续：**
 
-- `pauseStreaming`：abort 当前控制器，记录 `resumeEventCount`、`pausedMessage`
-- `resumeStreaming`：再请求并带 `resumeFrom`（对 mock 有效）
+- `pauseStreaming`：`POST /api/chat/stop_stream` → 原 SSE `incomplete`；记 `resumeEventCount`、`pausedMessage`；落半成品
+- `resumeStreaming`：`POST /api/chat/continue`（snapshot 优先，否则 fallback `resumeFrom` / `assistantPrefix`）
 
 ### 7.3 页面编排 `pages/sbsjjc/index.tsx`
 
@@ -344,7 +345,8 @@ export const API_BASE =
 | Markdown 未闭合 | `sanitizeStreamingMarkdown` |
 | 表格/图残缺 | 防御性渲染 + ErrorBoundary |
 | DeepSeek 失败 | 推一条错误 text + done |
-| 客户端离开 | abort 上游 fetch |
+| 产品暂停 | `stop_stream` → 上游 abort + SSE `incomplete`（HTTP 200） |
+| 硬停 / 删会话 / 连接断开 | 前端 abort → `req.aborted` → 上游 fetch 掐断 |
 | MySQL 挂 | 后端无持久化启动；会话刷新可能丢 |
 
 ### 9.3 mock 测试关键词（后端已实现）
@@ -410,7 +412,7 @@ Free Render 有冷启动；可先打 `/api/health` 预热。
 
 ### 12.1 简历可写（示例）
 
-- 独立实现 AI 对话端到端：SSE 流式协议、多会话（AbortController 隔离）、停止/暂停续传  
+- 独立实现 AI 对话端到端：SSE 流式协议、多会话（AbortController 隔离）、stop_stream / continue 暂停续传  
 - 接入 DeepSeek 流式 API：多轮 history、教育向 Prompt；密钥服务端托管  
 - 双模式：结构化 mock（思考/表格/图表/chunk）与真模型并存，可演示能力边界  
 - 前端：Zustand + Virtuoso + Markdown/LaTeX/代码高亮；流式 Markdown 安全修补  
@@ -443,7 +445,7 @@ Free Render 有冷启动；可先打 `/api/health` 预热。
 发送前 `buildChatHistory`；后端拼 system + history + user。
 
 **Q8：暂停续传怎么实现？**  
-记录已消费事件数 `resumeEventCount`，mock 用 `resumeFrom` 切片；DeepSeek 路径不做事件级续传。
+产品暂停走 `stop_stream`，原 SSE 推 `incomplete`（不是 abort）。继续走 `/continue`：服务端 stopped snapshot 优先；fallback 时 mock 用 `resumeFrom` 切片，DeepSeek 用 `assistantPrefix` prefill。
 
 **Q9：虚拟列表怎么选？**  
 `react-virtuoso`，流式追加 + `followOutput`，适合聊天场景。
@@ -476,12 +478,15 @@ SSE 新 type → Store 解析进新 block → 新 Renderer；协议与 UI 同步
 | Store 面试口述 | [`useChatStore-面试讲解.md`](./useChatStore-面试讲解.md) |
 | 发消息全时间线口述 | [`发消息全链路-面试口述.md`](./发消息全链路-面试口述.md) |
 | Store / SSE 循环 | `src/store/useChatStore.ts` → `sendMessage` / `pauseStreaming` / `resumeStreaming` |
+| SSE 消费层 | `src/utils/consumeChatSSE.ts`（`incomplete` / `prematureEnd`） |
+| 执行顺序详解 | [`useChatStore-执行顺序详解.md`](./useChatStore-执行顺序详解.md) |
 | 教学版读流 Hook | `src/hooks/useStreamMessage.ts` |
-| API_BASE | `src/api/chat.ts` |
+| API_BASE / stop / continue | `src/api/chat.ts` → `stopStreamAPI` / `continueChatAPI` |
 | 快捷入口 | `src/components/Chat/ChatPanel.tsx` → `QUICK_ACTIONS` |
 | Markdown 修补 | `src/utils/sanitizeStreamingMarkdown.ts` |
 | 静态路由 | `src/router/index.tsx` → path `sbsjjc` |
 | 双模式路由 | `react-node/src/routes/chat.ts` |
+| 活动流 Registry | `react-node` → `streamRegistry.ts`；`POST /api/chat/stop_stream`、`/continue` |
 | DeepSeek | `react-node/src/services/deepseekService.ts` → `streamDeepSeekChat` |
 | Mock | `react-node/src/services/aiService.ts` → `generateStream` / `isMockDemoMessage` |
 | CORS / health | `react-node/src/index.ts` |

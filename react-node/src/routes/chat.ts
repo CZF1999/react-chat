@@ -10,6 +10,16 @@ import {
   streamDeepSeekChat,
   type ChatHistoryMessage,
 } from '../services/deepseekService.js';
+import {
+  appendStreamText,
+  bumpStreamEventCount,
+  clearStoppedSnapshot,
+  getStoppedSnapshot,
+  registerStream,
+  requestStop,
+  unregisterStream,
+} from '../services/streamRegistry.js';
+import db from '../db.js';
 
 const router = Router();
 
@@ -58,23 +68,85 @@ function createSseReadable(res: Response): {
   };
 }
 
+async function updateSessionPause(
+  sessionId: string | undefined,
+  state: {
+    isPaused: boolean;
+    pausedMessage?: string | null;
+    resumeEventCount?: number | null;
+  },
+): Promise<void> {
+  if (!sessionId || !db.pool) return;
+  try {
+    const fields: string[] = ['is_paused = ?', 'updated_at = ?'];
+    const values: any[] = [state.isPaused ? 1 : 0, Date.now()];
+    // 仅在显式传入时更新，避免 found:false 时把 paused_message 写成 null
+    if ('pausedMessage' in state) {
+      fields.push('paused_message = ?');
+      values.push(state.pausedMessage ?? null);
+    }
+    if ('resumeEventCount' in state) {
+      fields.push('resume_event_count = ?');
+      values.push(state.resumeEventCount ?? null);
+    }
+    values.push(sessionId);
+    await db.pool.query(
+      `UPDATE sessions SET ${fields.join(', ')} WHERE id = ?`,
+      values,
+    );
+  } catch (err) {
+    console.error('[chat] 更新暂停元数据失败:', err);
+  }
+}
+
+function wrapTrackedPush(
+  sessionId: string,
+  messageId: string,
+  pushEvent: (event: SSEEvent | string) => void,
+): (event: SSEEvent | string) => void {
+  return (event) => {
+    if (typeof event !== 'string') {
+      if (event.type === 'text' && event.data && 'content' in event.data) {
+        appendStreamText(
+          sessionId,
+          messageId,
+          (event.data as { content: string }).content || '',
+        );
+      }
+      // incomplete 不计入；收尾 done 走 raw pushEvent（见 stop 分支）
+      if (event.type !== 'incomplete') {
+        bumpStreamEventCount(sessionId, messageId);
+      }
+    }
+    pushEvent(event);
+  };
+}
+
 async function pushMockStream(options: {
   message: string;
   sessionId?: string;
   resumeFrom?: number;
+  skillsPrompt?: string;
   isAborted: () => boolean;
   pushEvent: (event: SSEEvent | string) => void;
-  end: () => void;
-}): Promise<void> {
-  const { message, sessionId, resumeFrom, isAborted, pushEvent, end } = options;
+}): Promise<{ stopped: boolean }> {
+  const { message, sessionId, resumeFrom, skillsPrompt, isAborted, pushEvent } =
+    options;
 
-  const allEvents = generateStream(message);
-  const events =
-    resumeFrom && resumeFrom > 0 ? allEvents.slice(resumeFrom) : allEvents;
+  const allEvents = generateStream(message, skillsPrompt);
+  let from = resumeFrom && resumeFrom > 0 ? resumeFrom : 0;
+  // 越界则回退到 0，避免空 slice 立刻 done、前端像「点了没反应」
+  if (from >= allEvents.length) {
+    console.warn(
+      `[chat:mock] resumeFrom=${from} >= 总事件 ${allEvents.length}，回退到 0`,
+    );
+    from = 0;
+  }
+  const events = from > 0 ? allEvents.slice(from) : allEvents;
   console.log(
     `[chat:mock] session=${sessionId || 'anonymous'} 总事件 ${allEvents.length}，` +
-      (resumeFrom
-        ? `跳过前 ${resumeFrom} 个，剩余 ${events.length} 个`
+      (from > 0
+        ? `跳过前 ${from} 个，剩余 ${events.length} 个`
         : `全部 ${events.length} 个`) +
       `，SSE 结构化流式输出`,
   );
@@ -105,9 +177,9 @@ async function pushMockStream(options: {
     if (event.type === 'thinking') {
       delay = 600;
     } else if (event.type === 'table_loading' || event.type === 'chart_loading') {
-      delay = 800;
+      delay = 1000;
     } else if (event.type === 'data_chunk') {
-      delay = 400;
+      delay = 1200;
     } else if (event.type === 'text') {
       const hasChinese = /[一-鿿]/.test(event.data.content);
       delay = hasChinese ? 50 : 25;
@@ -120,43 +192,64 @@ async function pushMockStream(options: {
     await sleep(delay);
   }
 
+  const stopped = isAborted();
   if (
-    !isAborted() &&
+    !stopped &&
     (events.length === 0 || events[events.length - 1].type !== 'done')
   ) {
     pushEvent({ type: 'done', data: null });
   }
 
-  end();
-  console.log('[chat:mock] SSE 结构化输出完成');
+  console.log(
+    `[chat:mock] SSE 结构化输出${stopped ? '已停止(incomplete)' : '完成'}`,
+  );
+  return { stopped };
 }
 
 async function pushDeepSeekStream(options: {
   message: string;
   sessionId?: string;
   history?: ChatHistoryMessage[];
+  assistantPrefix?: string;
+  skillsPrompt?: string;
+  messageId?: string;
+  parentMessageId?: string;
   isAborted: () => boolean;
   signal: AbortSignal;
   pushEvent: (event: SSEEvent | string) => void;
-  end: () => void;
-}): Promise<void> {
-  const { message, sessionId, history, isAborted, signal, pushEvent, end } =
-    options;
+}): Promise<{ stopped: boolean }> {
+  const {
+    message,
+    sessionId,
+    history,
+    assistantPrefix,
+    skillsPrompt,
+    messageId,
+    parentMessageId,
+    isAborted,
+    signal,
+    pushEvent,
+  } = options;
 
   console.log(
-    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0}`,
+    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0} prefixLen=${assistantPrefix?.length ?? 0} skills=${skillsPrompt ? 'yes' : 'no'} messageId=${messageId || '-'} parent=${parentMessageId || '-'}`,
   );
 
   try {
-    for await (const event of streamDeepSeekChat(message, signal, history)) {
+    for await (const event of streamDeepSeekChat(
+      message,
+      signal,
+      history,
+      assistantPrefix,
+      skillsPrompt,
+    )) {
       if (isAborted() || signal.aborted) break;
       pushEvent(event);
     }
   } catch (err) {
     if (signal.aborted || isAborted()) {
-      console.log('[chat:deepseek] 客户端已中止');
-      end();
-      return;
+      console.log('[chat:deepseek] 上游已中止（stop_stream / 断开）');
+      return { stopped: true };
     }
     console.error('[chat:deepseek] 调用失败:', err);
     const msg = err instanceof Error ? err.message : String(err);
@@ -165,85 +258,336 @@ async function pushDeepSeekStream(options: {
       data: { content: `\n\n⚠️ DeepSeek 调用失败：${msg}` },
     });
     pushEvent({ type: 'done', data: null });
+    return { stopped: false };
   }
 
-  end();
-  console.log('[chat:deepseek] SSE 输出完成');
+  const stopped = isAborted() || signal.aborted;
+  if (!stopped) {
+    // streamDeepSeekChat 通常已含 done；若无则补一个
+    // 这里不强制补，避免双 done；前端对 done 仅 bump
+  }
+  console.log(
+    `[chat:deepseek] SSE 输出${stopped ? '已停止(incomplete)' : '完成'}`,
+  );
+  return { stopped };
+}
+
+type RunStreamOptions = {
+  message: string;
+  sessionId: string;
+  messageId: string;
+  parentMessageId?: string;
+  history?: ChatHistoryMessage[];
+  assistantPrefix?: string;
+  skillsPrompt?: string;
+  resumeFrom?: number;
+  useMock: boolean;
+  req: Request;
+  res: Response;
+  /** continue 时带入已有半成品计数/前缀 */
+  initialAccumulatedText?: string;
+  initialEventCount?: number;
+};
+
+async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
+  const {
+    message,
+    sessionId,
+    messageId,
+    parentMessageId,
+    history,
+    assistantPrefix,
+    skillsPrompt,
+    resumeFrom,
+    useMock,
+    req,
+    res,
+    initialAccumulatedText = '',
+    initialEventCount = 0,
+  } = options;
+
+  setupSseHeaders(req, res);
+  const { readable, pushEvent, end } = createSseReadable(res);
+
+  let clientAborted = false;
+  const upstreamAbort = new AbortController();
+
+  const entry = registerStream({
+    sessionId,
+    messageId,
+    parentMessageId,
+    userMessage: message,
+    history,
+    useMock,
+    skillsPrompt,
+    upstreamAbort,
+    pushEvent,
+    end,
+    accumulatedText: initialAccumulatedText,
+    eventCount: initialEventCount,
+  });
+
+  req.on('aborted', () => {
+    clientAborted = true;
+    entry.stopRequested = true;
+    upstreamAbort.abort();
+    try {
+      readable.destroy();
+    } catch {
+      /* ignore */
+    }
+    console.log('[chat] 客户端连接已中止');
+  });
+
+  const isAborted = () =>
+    entry.stopRequested || clientAborted || Boolean(req.aborted);
+
+  const trackedPush = wrapTrackedPush(sessionId, messageId, pushEvent);
+
+  let stopped = false;
+  try {
+    if (useMock) {
+      const result = await pushMockStream({
+        message,
+        sessionId,
+        resumeFrom,
+        skillsPrompt,
+        isAborted,
+        pushEvent: trackedPush,
+      });
+      stopped = result.stopped;
+    } else {
+      const result = await pushDeepSeekStream({
+        message,
+        sessionId,
+        history,
+        assistantPrefix,
+        skillsPrompt,
+        messageId,
+        parentMessageId,
+        isAborted,
+        signal: upstreamAbort.signal,
+        pushEvent: trackedPush,
+      });
+      stopped = result.stopped;
+    }
+
+    // 用户 stop_stream：优雅收尾（HTTP 仍 200）；收尾 done 不计入 eventCount
+    if (stopped && entry.stopRequested && !clientAborted) {
+      pushEvent({
+        type: 'incomplete',
+        data: { reason: 'user_stop', messageId },
+      });
+      pushEvent({ type: 'done', data: null });
+    }
+  } catch (err) {
+    console.error('[chat] SSE 推送错误:', err);
+    try {
+      if (!clientAborted) {
+        pushEvent({
+          type: 'text',
+          data: {
+            content: `\n\n⚠️ 服务错误：${err instanceof Error ? err.message : String(err)}`,
+          },
+        });
+        pushEvent({ type: 'done', data: null });
+      }
+    } catch {
+      // ignore
+    }
+  } finally {
+    const shouldSnapshot = entry.stopRequested && !clientAborted;
+    unregisterStream(sessionId, messageId, {
+      saveSnapshotIfStopped: shouldSnapshot,
+    });
+    if (!clientAborted) {
+      try {
+        end();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 // POST /api/chat - SSE 流式聊天（DeepSeek 真模型 / mock 演示双模式）
 router.post('/', async (req: Request, res: Response) => {
-  const { message, sessionId, resumeFrom, demo, history } = req.body as {
+  const {
+    message,
+    sessionId,
+    resumeFrom,
+    demo,
+    history,
+    messageId,
+    parentMessageId,
+    assistantPrefix,
+    skillsPrompt,
+  } = req.body as {
     message?: string;
     sessionId?: string;
     resumeFrom?: number;
     demo?: boolean;
     history?: ChatHistoryMessage[];
+    messageId?: string;
+    parentMessageId?: string;
+    assistantPrefix?: string;
+    skillsPrompt?: string;
   };
 
   if (!message || typeof message !== 'string' || !message.trim()) {
     res.status(400).json({ error: 'message 字段不能为空' });
     return;
   }
+  if (!sessionId || !messageId) {
+    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+    return;
+  }
 
   const trimmed = message.trim();
   const useMock =
-    demo === true ||
-    !hasDeepSeekKey() ||
-    isMockDemoMessage(trimmed);
+    demo === true || !hasDeepSeekKey() || isMockDemoMessage(trimmed);
 
-  setupSseHeaders(req, res);
-  const { readable, pushEvent, end } = createSseReadable(res);
+  await runRegisteredStream({
+    message: trimmed,
+    sessionId,
+    messageId,
+    parentMessageId,
+    history,
+    assistantPrefix,
+    skillsPrompt:
+      typeof skillsPrompt === 'string' && skillsPrompt.trim()
+        ? skillsPrompt.trim()
+        : undefined,
+    resumeFrom,
+    useMock,
+    req,
+    res,
+  });
+});
 
-  let aborted = false;
-  const upstreamAbort = new AbortController();
+/** POST /api/chat/stop_stream - 服务端优雅停止指定消息的流 */
+router.post('/stop_stream', async (req: Request, res: Response) => {
+  const { sessionId, messageId } = req.body as {
+    sessionId?: string;
+    messageId?: string;
+  };
 
-  req.on('aborted', () => {
-    aborted = true;
-    upstreamAbort.abort();
-    readable.destroy();
-    console.log('[chat] 客户端已中止');
+  if (!sessionId || !messageId) {
+    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+    return;
+  }
+
+  const { found, entry } = requestStop(sessionId, messageId);
+  if (!found || !entry) {
+    // 可能已经结束；只保证 is_paused，勿清空 paused_message
+    await updateSessionPause(sessionId, { isPaused: true });
+    res.json({ success: true, found: false });
+    return;
+  }
+
+  await updateSessionPause(sessionId, {
+    isPaused: true,
+    pausedMessage: entry.userMessage,
+    resumeEventCount: entry.eventCount,
   });
 
-  const isAborted = () => aborted || Boolean(req.aborted);
+  console.log(
+    `[chat:stop_stream] session=${sessionId} messageId=${messageId} eventCount=${entry.eventCount}`,
+  );
+  res.json({
+    success: true,
+    found: true,
+    eventCount: entry.eventCount,
+  });
+});
 
-  try {
-    if (useMock) {
-      await pushMockStream({
-        message: trimmed,
-        sessionId,
-        resumeFrom,
-        isAborted,
-        pushEvent,
-        end,
-      });
-    } else {
-      // 真实模型不支持按事件下标 resumeFrom
-      await pushDeepSeekStream({
-        message: trimmed,
-        sessionId,
-        history,
-        isAborted,
-        signal: upstreamAbort.signal,
-        pushEvent,
-        end,
-      });
-    }
-  } catch (err) {
-    console.error('[chat] SSE 推送错误:', err);
-    try {
-      pushEvent({
-        type: 'text',
-        data: {
-          content: `\n\n⚠️ 服务错误：${err instanceof Error ? err.message : String(err)}`,
-        },
-      });
-      pushEvent({ type: 'done', data: null });
-      end();
-    } catch {
-      // ignore
-    }
+/** POST /api/chat/continue - 按同 messageId 续写（SSE） */
+router.post('/continue', async (req: Request, res: Response) => {
+  const {
+    sessionId,
+    messageId,
+    fallback_to_resume,
+    message,
+    assistantPrefix,
+    resumeFrom,
+    parentMessageId,
+    history,
+    demo,
+    skillsPrompt,
+  } = req.body as {
+    sessionId?: string;
+    messageId?: string;
+    fallback_to_resume?: boolean;
+    message?: string;
+    assistantPrefix?: string;
+    resumeFrom?: number;
+    parentMessageId?: string;
+    history?: ChatHistoryMessage[];
+    demo?: boolean;
+    skillsPrompt?: string;
+  };
+
+  if (!sessionId || !messageId) {
+    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+    return;
   }
+
+  const snap = getStoppedSnapshot(sessionId, messageId);
+  const useFallback = Boolean(fallback_to_resume);
+
+  const userMessage = snap?.userMessage || (useFallback ? message : undefined);
+  if (!userMessage || !String(userMessage).trim()) {
+    res.status(400).json({
+      error: '无法续写：缺少半成品快照，且未提供 fallback message',
+    });
+    return;
+  }
+
+  const trimmed = String(userMessage).trim();
+  const prefix =
+    snap?.accumulatedText ||
+    (useFallback ? assistantPrefix || '' : '') ||
+    '';
+  const eventCount =
+    snap?.eventCount ??
+    (useFallback && typeof resumeFrom === 'number' ? resumeFrom : 0);
+  const resolvedParent = snap?.parentMessageId || parentMessageId;
+  const resolvedHistory = snap?.history || history;
+  const resolvedSkills =
+    snap?.skillsPrompt ||
+    (typeof skillsPrompt === 'string' && skillsPrompt.trim()
+      ? skillsPrompt.trim()
+      : undefined);
+  const useMock =
+    snap?.useMock ??
+    (demo === true || !hasDeepSeekKey() || isMockDemoMessage(trimmed));
+
+  clearStoppedSnapshot(sessionId, messageId);
+  await updateSessionPause(sessionId, {
+    isPaused: false,
+    pausedMessage: null,
+    resumeEventCount: null,
+  });
+
+  console.log(
+    `[chat:continue] session=${sessionId} messageId=${messageId} prefixLen=${prefix.length} resumeFrom=${eventCount} mock=${useMock} fromSnap=${Boolean(snap)}`,
+  );
+
+  await runRegisteredStream({
+    message: trimmed,
+    sessionId,
+    messageId,
+    parentMessageId: resolvedParent,
+    history: resolvedHistory,
+    assistantPrefix: prefix || undefined,
+    skillsPrompt: resolvedSkills,
+    resumeFrom: useMock ? eventCount : undefined,
+    useMock,
+    req,
+    res,
+    initialAccumulatedText: prefix,
+    initialEventCount: eventCount,
+  });
 });
 
 export default router;

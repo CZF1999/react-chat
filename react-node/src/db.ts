@@ -48,11 +48,12 @@ export async function initDB(): Promise<void> {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
-  // 兼容已有数据库：添加暂停相关列（如果不存在）
+  // 兼容已有数据库：添加暂停 / 分叉相关列（如果不存在）
   for (const col of [
     { name: 'is_paused', def: 'TINYINT NOT NULL DEFAULT 0' },
     { name: 'paused_message', def: 'TEXT DEFAULT NULL' },
     { name: 'resume_event_count', def: 'INT DEFAULT NULL' },
+    { name: 'active_leaf_id', def: 'VARCHAR(64) DEFAULT NULL' },
   ]) {
     try {
       await pool.query(`ALTER TABLE \`sessions\` ADD COLUMN \`${col.name}\` ${col.def}`);
@@ -69,14 +70,29 @@ export async function initDB(): Promise<void> {
       \`content_blocks\` JSON DEFAULT NULL,
       \`thinking_stages\` JSON DEFAULT NULL,
       \`created_at\` BIGINT NOT NULL,
+      \`parent_id\` VARCHAR(64) DEFAULT NULL,
+      \`sibling_group_id\` VARCHAR(64) DEFAULT NULL,
+      \`version_index\` INT NOT NULL DEFAULT 0,
       PRIMARY KEY (\`id\`),
       INDEX \`idx_session_id\` (\`session_id\`),
+      INDEX \`idx_session_sibling\` (\`session_id\`, \`sibling_group_id\`, \`version_index\`),
       CONSTRAINT \`fk_messages_session\`
         FOREIGN KEY (\`session_id\`)
         REFERENCES \`sessions\` (\`id\`)
         ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  // 兼容已有 messages 表：分叉字段
+  for (const col of [
+    { name: 'parent_id', def: 'VARCHAR(64) DEFAULT NULL' },
+    { name: 'sibling_group_id', def: 'VARCHAR(64) DEFAULT NULL' },
+    { name: 'version_index', def: 'INT NOT NULL DEFAULT 0' },
+  ]) {
+    try {
+      await pool.query(`ALTER TABLE \`messages\` ADD COLUMN \`${col.name}\` ${col.def}`);
+    } catch { /* 列已存在，忽略 */ }
+  }
 
   console.log('[db] 表 sessions / messages 已就绪');
 }

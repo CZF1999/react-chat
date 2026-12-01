@@ -13,9 +13,9 @@
 
 ## 1. 一句话定位（开场 15 秒）
 
-> 这是 AI 对话的 Zustand 状态中心：管多会话 CRUD、历史分页、SSE 流式消费、约 33ms 节流刷 UI、暂停续传和断线重试；不可序列化的 Abort/事件计数放模块级 Map，会驱动渲染的 sessions 进 Store。
+> 这是 AI 对话的 Zustand 状态中心：管多会话 CRUD、历史分页、SSE 流式消费、约 33ms 节流刷 UI、服务端 `stop_stream` / `continue` 的暂停续传和断线重试；不可序列化的 Abort/事件计数/`streamEpochs` 放模块级 Map，会驱动渲染的 sessions 进 Store。
 
-**加分边界：** `useStreamMessage` 回答「单条流怎么读」；`useChatStore` 回答「多会话并发 + 结构化内容块 + 产品控制（暂停/停止/重连）怎么落地」。
+**加分边界：** `useStreamMessage` 回答「单条流怎么读」；`useChatStore` 回答「多会话并发 + 结构化内容块 + 产品控制（暂停走 stop_stream、继续走 /continue、硬停才 abort）怎么落地」。
 
 ---
 
@@ -25,36 +25,36 @@
 flowchart TB
   UI[ChatPanel / MessageList]
   Store[useChatStore]
-  Maps[abortControllers / streamEventCounts / resumeEventCounts]
+  Maps[abortControllers / streamEventCounts / resumeEventCounts / streamEpochs]
   API[chat REST API]
-  SSE["POST /chat SSE"]
+  SSE["POST /chat 与 /chat/continue SSE"]
 
   UI -->|sendMessage pause resume stop| Store
   Store -->|set sessions| UI
   Store --> Maps
   Store --> API
   Store --> SSE
-  SSE -->|JSON events| Store
+  SSE -->|JSON events incl incomplete| Store
   Store -->|throttledFlush flushMessages| Store
 ```
 
 **必须强调的三点：**
 
 1. **唯一真相源：** `sessions[]` + `activeSessionId`
-2. **按会话隔离取消：** `Map<sessionId, AbortController>`，切到别的会话**不杀**后台流
+2. **按会话隔离取消：** `Map<sessionId, AbortController>`，切到别的会话**不杀**后台流；产品暂停**不** abort，走 `stop_stream`
 3. **流式中间态在闭包：** `contentBlocks` / `thinkingStages` 先在 `sendMessage` 局部累积，再经 `flushMessages` 写入 Store
 
 对外能力一览：
 
 | 能力 | 方法 | 面试一句话 |
 |------|------|------------|
-| 初始化 | `initStore` | 拉会话；失败本地降级 |
+| 初始化 | `initStore` | 拉会话后 `loadMessages`；失败本地降级 |
 | 会话 CRUD | `create / delete / rename / setActive` | 乐观更新；删前 abort |
-| 历史 | `loadMessages` / `loadMoreMessages` | 懒加载 + 前置去重 |
-| 发消息 | `sendMessage` | 占位 → SSE → 节流 flush → 落库 |
-| 流控制 | `pause / resume / stop / stopAll` | 暂停可续；停止清暂停态 |
+| 历史 | `loadMessages` / `loadMoreMessages` | 懒加载 + 前置去重；恢复 pause 元数据 |
+| 发消息 | `sendMessage` | 占位 → SSE → 节流 flush → ~2.5s 半成品落库 |
+| 流控制 | `pause / resume / stop / stopAll` | 暂停=`stop_stream`→`incomplete`；继续=`/continue`；硬停才 abort |
 | 刷 UI | `flushMessages` | 末条快路径；派生 `content` |
-| 持久化 | `persistMessages` | 流结束 / 暂停 / 停止后同步后端 |
+| 持久化 | `persistMessages` | 流中节流半成品；结束/暂停/停止再同步 pause |
 
 ---
 
@@ -64,9 +64,10 @@ flowchart TB
 
 | 变量 | 作用 | 面试怎么说 |
 |------|------|------------|
-| `abortControllers` | 每个会话一把 AbortController | 不可序列化；devtools / persist 不该存 |
+| `abortControllers` | 每个会话一把 AbortController | **强制中断**用；产品暂停不 abort；不可序列化 |
 | `streamEventCounts` | 当前流已消费的 SSE 事件数 | 流式过程中实时更新；pause 时快照 |
-| `resumeEventCounts` | 暂停点事件计数 | resume 时 body 带 `resumeFrom`，服务端跳过已推事件 |
+| `resumeEventCounts` | 暂停点事件计数 | continue fallback 带 `resumeFrom` |
+| `streamEpochs` | 每轮 send/resume 自增 | 防旧 send 收尾踩踏 resume |
 | `buildChatHistory` | 最近 20 条纯文本多轮 | 排除空内容 / `isStreaming` 占位，控 token |
 | `generateId` | `prefix_counter_timestamp` | 本地乐观 id，不依赖后端即时返回 |
 
@@ -193,14 +194,21 @@ const FLUSH_INTERVAL_MS = 33; // ~30fps
 
 | API | 行为 | 面试一句 |
 |-----|------|----------|
-| `pauseStreaming` | abort + 把 `streamEventCounts` 快照到 `resumeEventCounts` + `isPaused` + 持久化暂停态与 `pausedMessage` | 保留半成品，可续 |
-| `resumeStreaming` | 从最后一条 assistant 的 `contentBlocks` 续写；body 带 `resumeFrom`；清后端暂停态 | 服务端跳过已消费事件，客户端不重复渲染 |
-| `stopStreaming` | abort + 清两份计数 + `isPaused=false` + 落库 | 本轮结束，不续 |
+| `pauseStreaming` | `stop_stream` + 快照 count + `isPaused` + 落半成品；原 SSE 收 `incomplete`（**不** abort） | 优雅停，可续 |
+| `resumeStreaming` | 按 `pausedAssistantId`/最近 assistant 定位；`POST /continue`（snapshot 或 fallback） | 服务端断点续推，客户端追加 blocks |
+| `stopStreaming` | **才** abort + 清计数 + `isPaused=false` + 落库 | 本轮结束，不续 |
 | `stopAllStreaming` | Map 里全部 abort + 全员 `isStreaming=false` | 卸载 / 全局清理 |
 
-**`pausedMessage` 干什么？** 暂停时记下触发本轮的用户原文；继续时还要带同一 `message` 让服务端从断点后续推。
+**pause ≠ abort：**
 
-**刷新后 resume？** 计数优先读内存 Map，否则读 session 上恢复的 `resumeEventCount`（暂停时已通过 `updatePauseStateAPI` 落库）。
+| | `stop_stream`（产品暂停） | `abort`（硬停/删会话） | `stopStreaming` |
+|--|---------------------------|------------------------|-----------------|
+| 连接 | 原 SSE 正常收 `incomplete`+`done`，HTTP 200 | fetch/reader 抛 AbortError | 同上 abort |
+| 本地 | `isPaused=true`，半成品可续 | 视场景 | 清 pause，不续 |
+
+**`pausedMessage` 干什么？** 暂停时记下触发本轮的用户原文；continue fallback 还要带同一 `message`。
+
+**刷新后 resume？** 计数优先读内存 Map，否则读 session 上恢复的 `resumeEventCount`；`initStore`/`loadMessages` 会补 `pausedAssistantId`。
 
 ```mermaid
 sequenceDiagram
@@ -208,11 +216,12 @@ sequenceDiagram
   participant Store
   participant Server
   User->>Store: pauseStreaming
-  Store->>Store: 快照 resumeEventCount
-  Store->>Server: abort + 持久化暂停态
+  Store->>Store: 快照 resumeEventCount + persist 半成品
+  Store->>Server: POST /chat/stop_stream
+  Server-->>Store: 原 SSE incomplete + done
   User->>Store: resumeStreaming
-  Store->>Server: POST resumeFrom
-  Server-->>Store: 从断点继续 SSE
+  Store->>Server: POST /chat/continue
+  Server-->>Store: snapshot 或 fallback 续 SSE
   Store->>Store: 在已有 contentBlocks 上追加
 ```
 
@@ -238,8 +247,8 @@ sequenceDiagram
 2. **发消息：** 先截最近 20 条 history，再插入 user + 流式 assistant 占位；POST `/chat` 收 SSE。
 3. **读流：** fetch + ReadableStream + 行缓冲，和教学 Hook 一样；差别是 `data:` 里是 JSON，按 type 更新 thinking / text / table / chart。
 4. **性能：** 内容先累在闭包数组，约 33ms 节流一次 `flushMessages`；assistant 保证在末尾，更新走 O(1)。
-5. **控制：** 每个 sessionId 一把 AbortController。暂停会记下已消费事件数，继续时带 `resumeFrom`；停止则清暂停态并落库。断线最多重试 3 次指数退避，用户 abort 不重试。
-6. **收尾：** 流结束把 `isStreaming` 置 false 并 `persistMessages`。
+5. **控制：** 产品暂停走 `stop_stream`→`incomplete`（不 abort）；继续走 `/continue`；硬停/删会话才 abort。断线 `prematureEnd` 最多重试 3 次指数退避。
+6. **收尾：** 流结束把 `isStreaming` 置 false 并 `persistMessages`；约 2.5s 流中只落半成品 messages。
 
 ---
 
@@ -247,8 +256,8 @@ sequenceDiagram
 
 | 问题 | 答法 |
 |------|------|
-| Abort 和 pause 有何区别？ | 都是 `abort()` 掐连接。pause 额外保存事件计数 + `isPaused` + `pausedMessage`，允许 resume；stop 清计数并不再续。 |
-| 重试会不会丢已显示内容？ | 重试会清空局部 blocks 并提示重连，等于从本轮重新拉（当前实现偏「整轮重来」）。可主动说：若要「断点续传式重试」应复用 pause 的 `resumeFrom` 思路。 |
+| Abort 和 pause 有何区别？ | **不是一回事。** 产品 pause = `stop_stream`，原 SSE 推 `incomplete`（`aborted=false`），保留半成品可 `/continue`。Abort 留给 `stopStreaming`/删会话/兜底断连。`incomplete` ≠ `aborted` ≠ `prematureEnd`。 |
+| 重试会不会丢已显示内容？ | 网络重试会带 `resumeFrom` / `assistantPrefix` 续写已有 blocks，不是整轮清空。`prematureEnd` 耗尽才标 `streamFailed` 让用户点继续。 |
 | 为什么 history 不含当前 user？ | 当前句放 `message` 字段；history 是「不含本轮」的上文，避免重复。 |
 | 切会话会停流吗？ | 不会。controller 按 sessionId 隔离；后台会话继续 flush 自己的 messages。 |
 | 刷新页面后还能继续暂停的回复吗？ | 暂停态和 `resumeEventCount` 会走 `updatePauseStateAPI`；恢复后优先内存，否则用 session 上的计数。 |
@@ -268,7 +277,7 @@ A：产品级 AI 对话不止「显示一段流式字」。要多会话、可切
 
 **Q：为什么 AbortController 不用 state？**
 
-A：它是命令式句柄，改它不需要触发渲染，也不能被 JSON 序列化。我用模块级 `Map<sessionId, AbortController>`，pause/stop/delete 时按 id 取出 `abort()`。原则和 Hook 里用 ref 一样，只是支持多连接。
+A：它是命令式句柄，改它不需要触发渲染，也不能被 JSON 序列化。我用模块级 `Map<sessionId, AbortController>`，**硬停/删会话**时按 id 取出 `abort()`；产品暂停不走它。原则和 Hook 里用 ref 一样，只是支持多连接。
 
 **Q：流式内容为什么不直接每次 set 拼接字符串？**
 
@@ -276,28 +285,27 @@ A：两层原因。一是内容不是纯文本，是 contentBlocks（text/table/
 
 **Q：暂停续传怎么保证不重复字？**
 
-A：客户端边收边数 SSE 事件，pause 时快照计数；resume 请求带 `resumeFrom`，服务端从该序号之后继续推。客户端从已有 contentBlocks 上追加，而不是清空重来。
+A：暂停走 `stop_stream`，服务端 Registry 留 stopped snapshot；继续优先 `POST /continue` 从 snapshot 续推。无 snapshot 时 fallback：mock 用 `resumeFrom` 切片，DeepSeek 用 `assistantPrefix` prefill。客户端按 `pausedAssistantId`/最近 assistant 定位半成品再追加。
 
 **Q：有什么你会主动改进的？**
 
-A：send 与 resume 里 SSE 解析 / handleDataChunk / throttledFlush 有重复，可抽成共享的 `consumeSSE`；网络重试目前整轮重置，可改成带 `resumeFrom` 的断点续传；生产可去掉 `console.log(lineBuffer)` 这类调试输出。
+A：表格/图表块在 DeepSeek 文本续写场景下 blockId 对齐仍是边界；可加强服务端 snapshot 覆盖面。流控协议本身（stop_stream / continue / incomplete）已对齐常见产品做法。
 
 ---
 
-## 12. 对照源码速查（行号区间）
+## 12. 对照源码速查
 
-| 区间（约） | 职责 |
-|------------|------|
-| 23–53 | 模块闭包：history 构建、Abort Map、事件计数、id 生成 |
-| 57–101 | Store 类型契约 |
-| 124–158 | `initStore` 与本地降级 |
-| 162–222 | `loadMessages` / `loadMoreMessages` |
-| 226–325 | 持久化、会话 CRUD、草稿 |
-| 329–387 | `flushMessages` 快/慢路径 |
-| 390–764 | `sendMessage`（主路径：重试 + SSE + 节流） |
-| 766–800 | `pauseStreaming` |
-| 802–1035 | `resumeStreaming` |
-| 1037–1066 | `stopStreaming` / `stopAllStreaming` |
+行号易漂，建议在 [`src/store/useChatStore.ts`](./src/store/useChatStore.ts) **搜函数名**：
+
+| 搜 | 职责 |
+|----|------|
+| 模块顶 `abortControllers` / `streamEpochs` | 闭包 Map |
+| `initStore` / `loadMessages` | 启动与历史恢复 |
+| `flushMessages` / `scheduleThrottledPersist` | 刷 UI + 半成品落库 |
+| `sendMessage` | 主路径：重试 + SSE + 节流 |
+| `pauseStreaming` | `stop_stream` |
+| `resumeStreaming` | `/continue` |
+| `stopStreaming` / `stopAllStreaming` | 硬停 |
 
 类型定义见 [`src/types/chat.ts`](./src/types/chat.ts)：`ChatMessage` / `MessageContent` / `SSEEventType` / `ChatSession`。
 
@@ -309,6 +317,6 @@ A：send 与 resume 里 SSE 解析 / handleDataChunk / throttledFlush 有重复�
 - [ ] 能手画：UI → Store → Map / REST / SSE → flush → UI
 - [ ] 能解释模块闭包 vs Zustand state 的划分原则
 - [ ] 能按步骤讲 sendMessage（history → 占位 → 读流 → 事件 → 节流 → 落库）
-- [ ] 能说清 pause / resume / stop 三者差异与 `resumeFrom`
-- [ ] 能解释 flush 快路径与 33ms 节流
-- [ ] 能答：切会话为何不中断后台流；Abort 为何不重试
+- [ ] 能说清 pause=`stop_stream`/`incomplete`、resume=`/continue`、stop=`abort`；以及 `incomplete` vs `aborted`
+- [ ] 能解释 flush 快路径与 33ms 节流、2.5s 仅 messages
+- [ ] 能答：切会话为何不中断后台流；产品暂停为何不 abort

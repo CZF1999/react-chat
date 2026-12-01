@@ -66,6 +66,12 @@ export interface ChatMessage {
   /** 思考过程阶段列表 */
   thinkingStages?: ThinkingStage[];
   createdAt?: number;
+  /** 本分支上一条消息；首条 user 为 null */
+  parentId?: string | null;
+  /** 同轮可切换版本共享；首版通常等于自身 id */
+  siblingGroupId?: string;
+  /** 组内版本序号 0..N-1，驱动 < i+1 / N > */
+  versionIndex?: number;
 }
 
 // ==================== SSE 事件类型 ====================
@@ -78,6 +84,7 @@ export type SSEEventType =
   | 'chart_loading'
   | 'chart_data'
   | 'data_chunk'
+  | 'incomplete'
   | 'done';
 
 export interface SSEThinkingData {
@@ -162,4 +169,14 @@ export interface ChatSession {
   pausedMessage?: string;
   /** 暂停时的 SSE 事件计数（用于继续时跳过已消费事件） */
   resumeEventCount?: number;
+  /** 本轮流式最终失败（可点重试） */
+  streamFailed?: boolean;
+  /** 暂停/中断时的 assistant 消息 id（产品级 continue） */
+  pausedAssistantId?: string;
+  /** 暂停/中断时的 user 消息 id */
+  pausedParentMessageId?: string;
+  /** 当前展示路径的叶子消息 id（通常是该分支最新 assistant） */
+  activeLeafId?: string | null;
+  /** 本会话勾选的 Skill id 列表 */
+  selectedSkillIds?: string[];
 }

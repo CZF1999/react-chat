@@ -51,6 +51,11 @@ export interface SSEDoneEvent {
   data: null;
 }
 
+export interface SSEIncompleteEvent {
+  type: 'incomplete';
+  data: { reason: string; messageId?: string };
+}
+
 export interface SSEDataChunkEvent {
   type: 'data_chunk';
   data: {
@@ -78,6 +83,7 @@ export type SSEEvent =
   | SSEChartLoadingEvent
   | SSEChartDataEvent
   | SSEDataChunkEvent
+  | SSEIncompleteEvent
   | SSEDoneEvent;
 
 // ==================== Mock 表格数据 ====================
@@ -203,6 +209,151 @@ function* generateTextEvents(text: string): Generator<SSEEvent> {
   }
 }
 
+type MockTable = {
+  title?: string;
+  columns: { key: string; title: string; dataIndex: string; width?: number }[];
+  data: Record<string, any>[];
+};
+
+/**
+ * 表格按行分批推送 data_chunk（index=0 带 columns，后续只带 rows）
+ * 对齐前端 consumeChatSSE 的 blockId 合并逻辑
+ */
+function* yieldTableChunks(
+  table: MockTable,
+  blockId: string,
+): Generator<SSEEvent> {
+  const rows = table.data || [];
+  const total = Math.max(rows.length, 1);
+
+  if (rows.length === 0) {
+    yield {
+      type: 'data_chunk',
+      data: {
+        chunkType: 'table',
+        blockId,
+        index: 0,
+        total: 0,
+        columns: table.columns,
+        title: table.title,
+        rows: [],
+      },
+    };
+    return;
+  }
+
+  yield {
+    type: 'data_chunk',
+    data: {
+      chunkType: 'table',
+      blockId,
+      index: 0,
+      total,
+      columns: table.columns,
+      title: table.title,
+      rows: [rows[0]],
+    },
+  };
+
+  for (let i = 1; i < rows.length; i++) {
+    yield {
+      type: 'data_chunk',
+      data: {
+        chunkType: 'table',
+        blockId,
+        index: i,
+        total,
+        rows: [rows[i]],
+      },
+    };
+  }
+}
+
+/**
+ * 图表按 series 分批推送 data_chunk（index=0 带 chartType/config/xAxis，后续追加 series）
+ */
+function* yieldChartChunks(options: {
+  chartType: 'bar' | 'line' | 'pie' | 'scatter';
+  title?: string;
+  config: Record<string, any>;
+  blockId: string;
+}): Generator<SSEEvent> {
+  const { chartType, title, config, blockId } = options;
+  const series = (config.series as Record<string, any>[]) || [];
+  const xAxisData = config.xAxis?.data as string[] | undefined;
+  const total = Math.max(series.length, 1);
+
+  if (series.length === 0) {
+    yield {
+      type: 'data_chunk',
+      data: {
+        chunkType: 'chart',
+        blockId,
+        index: 0,
+        total: 0,
+        chartType,
+        title,
+        config,
+        xAxisData,
+        series: [],
+      },
+    };
+    return;
+  }
+
+  const first = series[0];
+  yield {
+    type: 'data_chunk',
+    data: {
+      chunkType: 'chart',
+      blockId,
+      index: 0,
+      total,
+      chartType,
+      title,
+      config: { ...config, series: [first] },
+      xAxisData,
+      series: [first],
+    },
+  };
+
+  for (let i = 1; i < series.length; i++) {
+    yield {
+      type: 'data_chunk',
+      data: {
+        chunkType: 'chart',
+        blockId,
+        index: i,
+        total,
+        series: [series[i]],
+      },
+    };
+  }
+}
+
+/**
+ * 多路 data_chunk 流 round-robin 交叉推送（表一块 → 图一块 → …）
+ */
+function* yieldRoundRobin(
+  ...streams: Generator<SSEEvent>[]
+): Generator<SSEEvent> {
+  const states = streams.map((g) => ({ g, done: false }));
+  let anyAlive = true;
+  while (anyAlive) {
+    anyAlive = false;
+    for (const state of states) {
+      if (state.done) continue;
+      const next = state.g.next();
+      if (next.done) {
+        state.done = true;
+        continue;
+      }
+      anyAlive = true;
+      yield next.value;
+    }
+  }
+}
+
 /**
  * 生成完整的演示流（包含思考→文本→表格→图表）
  */
@@ -263,25 +414,31 @@ function* generateDemoFlow(): Generator<SSEEvent> {
   );
   yield { type: 'thinking', data: { stage: 'done', message: '数据检索完成' } };
 
-  // ============ 阶段3: 表格渲染 ============
+  // ============ 阶段3: 销售表 × 柱状图交叉推送 ============
   yield { type: 'thinking', data: { stage: 'processing', message: '正在整理表格数据...' } };
   yield { type: 'table_loading', data: { message: '正在生成销售数据表格...' } };
   yield { type: 'thinking', data: { stage: 'done', message: '表格数据整理完成' } };
-  yield { type: 'table_data', data: mockSalesTable };
 
-  // ============ 阶段4: 图表可视化 ============
   yield* generateTextEvents(
     '\n\n## 三、可视化分析\n\n' +
     '从表格数据可以看出几个关键趋势：\n\n' +
     '1. **营收持续增长**：Q1 到 Q4 营收从 1,280 万增长至 2,340 万，增幅达 82.8%\n' +
     '2. **利润率稳定提升**：Q1 利润率约 32.8%，Q4 提升至 45.3%\n' +
     '3. **成本控制有效**：成本增速（48.8%）远低于营收增速（82.8%）\n\n' +
-    '让我用图表来更直观地展示这些趋势。首先是营收与利润的柱状图对比：\n\n'
+    '让我用图表来更直观地展示这些趋势。销售表与营收柱状图将**交叉推送**（表一块 → 图一块）：\n\n'
   );
   yield { type: 'thinking', data: { stage: 'generating', message: '正在生成可视化图表...' } };
   yield { type: 'chart_loading', data: { message: '正在生成营收对比图表...' } };
   yield { type: 'thinking', data: { stage: 'done', message: '营收图表生成完成' } };
-  yield { type: 'chart_data', data: { chartType: 'bar', title: '季度营收与利润对比', config: createBarChartConfig() } };
+  yield* yieldRoundRobin(
+    yieldTableChunks(mockSalesTable, 'demo-sales-table'),
+    yieldChartChunks({
+      chartType: 'bar',
+      title: '季度营收与利润对比',
+      config: createBarChartConfig(),
+      blockId: 'demo-bar-chart',
+    }),
+  );
 
   yield* generateTextEvents(
     '\n\n接下来看用户增长的趋势：\n\n' +
@@ -293,19 +450,24 @@ function* generateDemoFlow(): Generator<SSEEvent> {
     '| Retention | 6月留存率 | 78.4% |\n' +
     '| Revenue | 月活 ARPU | ¥18.6 |\n' +
     '| Referral | 邀请率 | 12.3% |\n\n' +
-    '下面是对应的折线趋势图：\n\n'
+    '折线图与来源饼图同样交叉推送：\n\n'
   );
   yield { type: 'chart_loading', data: { message: '正在生成用户增长趋势图...' } };
-  yield { type: 'chart_data', data: { chartType: 'line', title: '用户增长趋势', config: createLineChartConfig() } };
-
-  yield* generateTextEvents(
-    '\n\n用户来源的分布情况如下，可以看出搜索引擎和社交媒体是主要流量入口：\n\n' +
-    '渠道占比的 **基尼系数** 可以用来衡量流量集中度：\n\n' +
-    '$$G = 1 - \\sum_{i=1}^{n} p_i^2$$\n\n' +
-    '计算结果显示出流量来源相对多元化，风险可控。\n\n'
-  );
   yield { type: 'chart_loading', data: { message: '正在生成用户来源分布图...' } };
-  yield { type: 'chart_data', data: { chartType: 'pie', title: '用户来源分布', config: createPieChartConfig() } };
+  yield* yieldRoundRobin(
+    yieldChartChunks({
+      chartType: 'line',
+      title: '用户增长趋势',
+      config: createLineChartConfig(),
+      blockId: 'demo-line-chart',
+    }),
+    yieldChartChunks({
+      chartType: 'pie',
+      title: '用户来源分布',
+      config: createPieChartConfig(),
+      blockId: 'demo-pie-chart',
+    }),
+  );
 
   // ============ 阶段5: 总结 ============
   yield* generateTextEvents(
@@ -720,87 +882,99 @@ export function isMockDemoMessage(message: string): boolean {
   return false;
 }
 
-export function generateStream(message: string): SSEEvent[] {
+function withSkillsPrefix(
+  events: SSEEvent[],
+  skillsPrompt?: string,
+): SSEEvent[] {
+  const prompt = skillsPrompt?.trim();
+  if (!prompt) return events;
+
+  const chartish =
+    /chart-first|fund-flow|图库|资金流向|表格|图表/.test(prompt);
+  const hint = chartish
+    ? '已应用图库/资金流向相关 Skill，将优先用表格或图表呈现。'
+    : '已应用所选 Skill 规范，将按规范约束输出格式。';
+
+  const prefix: SSEEvent[] = [
+    {
+      type: 'thinking',
+      data: { stage: 'analyzing', message: `Skill：${hint}` },
+    },
+    {
+      type: 'text',
+      data: { content: `> ${hint}\n\n` },
+    },
+  ];
+
+  const withoutDone = events.filter((e) => e.type !== 'done');
+  return [...prefix, ...withoutDone, { type: 'done', data: null }];
+}
+
+export function generateStream(
+  message: string,
+  skillsPrompt?: string,
+): SSEEvent[] {
   const lower = message.toLowerCase();
 
   // ===== 边界测试场景（优先匹配） =====
 
   // 测试1: 未闭合 Markdown 中断
   if (/中断.*markdown|markdown.*中断|未闭合|代码块.*中断/.test(lower)) {
-    return [...generateInterruptedMarkdownFlow()];
+    return withSkillsPrefix(
+      [...generateInterruptedMarkdownFlow()],
+      skillsPrompt,
+    );
   }
+
+  let events: SSEEvent[];
 
   // 测试2: 异常/残缺数据
   if (/异常.*数据|数据.*异常|残缺|损坏|bad.?data/.test(lower)) {
-    return [...generateBadDataFlow()];
+    events = [...generateBadDataFlow()];
+  } else if (/加载.*中断|中断.*加载|表格.*中断|loading.*interrupt/.test(lower)) {
+    // 测试3: loading 后中断
+    events = [...generateLoadingInterruptedFlow()];
+  } else if (/json.*错误|容错|fallback/.test(lower)) {
+    // 测试4: JSON 容错（需要在 chat.ts 中配合注入原始文本）
+    events = [...generateJsonFallbackFlow()];
+  } else if (/逐行|追加|chunk|分块|逐条|逐步/.test(lower)) {
+    // 逐块流式演示（表格逐行 / 图表逐系列）
+    events = [...generateChunkedFlow()];
+  } else if (/mermaid错误|坏流程图|坏.*mermaid/.test(lower)) {
+    // Mermaid 错误回退演示（须在「流程图」成功分支之前）
+    events = [...generateBadMermaidFlow()];
+  } else if (/mermaid|流程图|架构图/.test(lower)) {
+    // Mermaid 流程图演示
+    events = [...generateMermaidFlow()];
+  } else if (/错题|知识漏洞|分步骤讲解|先不要直接给出完整最终答案/.test(lower)) {
+    // 教育向：错题讲解
+    events = [...generateWrongQuestionFlow(message)];
+  } else if (/同类练习|考查点|由易到难|推荐 3 道|推荐3道/.test(lower)) {
+    // 教育向：同类练习推荐
+    events = [...generatePracticeRecommendFlow(message)];
+  } else if (/学生能懂|生活化例子|改写成|小练习巩固/.test(lower)) {
+    // 教育向：通俗改写
+    events = [...generateSimplifyExplainFlow(message)];
+  } else if (/markdown|渲染/.test(lower)) {
+    // 匹配包含"markdown"、"渲染" → Markdown 演示
+    events = [...generateSimpleFlow(message)];
+  } else if (/分析|数据|销售|报表|统计/.test(lower)) {
+    // 匹配包含"分析"、"数据"、"销售"等关键词 → 完整演示
+    events = [...generateDemoFlow()];
+  } else if (/图表|可视化|chart|趋势|增长/.test(lower)) {
+    // 匹配包含"图表"、"可视化" → 轻量图表演示
+    events = [...generateChartFlow()];
+  } else if (/对比|用户|活跃/.test(lower)) {
+    // 匹配包含"对比"、"用户" → 用户数据演示
+    events = [...generateUserDataFlow()];
+  } else if (/表格|table/.test(lower)) {
+    // 匹配包含"表格"、"table" → 表格+文本
+    events = [...generateTableFlow()];
+  } else {
+    events = [...generateSimpleFlow(message)];
   }
 
-  // 测试3: loading 后中断
-  if (/加载.*中断|中断.*加载|表格.*中断|loading.*interrupt/.test(lower)) {
-    return [...generateLoadingInterruptedFlow()];
-  }
-
-  // 测试4: JSON 容错（需要在 chat.ts 中配合注入原始文本）
-  if (/json.*错误|容错|fallback/.test(lower)) {
-    return [...generateJsonFallbackFlow()];
-  }
-
-  // 逐块流式演示（表格逐行 / 图表逐系列）
-  if (/逐行|追加|chunk|分块|逐条|逐步/.test(lower)) {
-    return [...generateChunkedFlow()];
-  }
-
-  // Mermaid 错误回退演示（须在「流程图」成功分支之前）
-  if (/mermaid错误|坏流程图|坏.*mermaid/.test(lower)) {
-    return [...generateBadMermaidFlow()];
-  }
-
-  // Mermaid 流程图演示
-  if (/mermaid|流程图|架构图/.test(lower)) {
-    return [...generateMermaidFlow()];
-  }
-
-  // 教育向：错题讲解
-  if (/错题|知识漏洞|分步骤讲解|先不要直接给出完整最终答案/.test(lower)) {
-    return [...generateWrongQuestionFlow(message)];
-  }
-
-  // 教育向：同类练习推荐
-  if (/同类练习|考查点|由易到难|推荐 3 道|推荐3道/.test(lower)) {
-    return [...generatePracticeRecommendFlow(message)];
-  }
-
-  // 教育向：通俗改写
-  if (/学生能懂|生活化例子|改写成|小练习巩固/.test(lower)) {
-    return [...generateSimplifyExplainFlow(message)];
-  }
-
-  // 匹配包含"markdown"、"渲染" → Markdown 演示
-  if (/markdown|渲染/.test(lower)) {
-    return [...generateSimpleFlow(message)];
-  }
-
-  // 匹配包含"分析"、"数据"、"销售"等关键词 → 完整演示
-  if (/分析|数据|销售|报表|统计/.test(lower)) {
-    return [...generateDemoFlow()];
-  }
-
-  // 匹配包含"图表"、"可视化" → 轻量图表演示
-  if (/图表|可视化|chart|趋势|增长/.test(lower)) {
-    return [...generateChartFlow()];
-  }
-
-  // 匹配包含"对比"、"用户" → 用户数据演示
-  if (/对比|用户|活跃/.test(lower)) {
-    return [...generateUserDataFlow()];
-  }
-
-  // 匹配包含"表格"、"table" → 表格+文本
-  if (/表格|table/.test(lower)) {
-    return [...generateTableFlow()];
-  }
-
-  return [...generateSimpleFlow(message)];
+  return withSkillsPrefix(events, skillsPrompt);
 }
 
 // ==================== 辅助流 ====================
@@ -959,18 +1133,33 @@ function* generateBadMermaidFlow(): Generator<SSEEvent> {
 
 function* generateChartFlow(): Generator<SSEEvent> {
   yield { type: 'thinking', data: { stage: 'analyzing', message: '正在分析数据可视化需求...' } };
-  yield* generateTextEvents('好的，让我为您生成数据可视化图表：\n\n');
+  yield* generateTextEvents('好的，让我为您生成数据可视化图表（柱 / 线 / 饼交叉推送）：\n\n');
   yield { type: 'thinking', data: { stage: 'done', message: '需求分析完成' } };
 
   yield { type: 'thinking', data: { stage: 'generating', message: '正在生成图表...' } };
   yield { type: 'chart_loading', data: { message: '正在生成营收对比图表...' } };
-  yield { type: 'chart_data', data: { chartType: 'bar', title: '季度营收与利润对比', config: createBarChartConfig() } };
-  yield* generateTextEvents('\n\n');
   yield { type: 'chart_loading', data: { message: '正在生成趋势图...' } };
-  yield { type: 'chart_data', data: { chartType: 'line', title: '用户增长趋势', config: createLineChartConfig() } };
-  yield* generateTextEvents('\n\n');
   yield { type: 'chart_loading', data: { message: '正在生成分布图...' } };
-  yield { type: 'chart_data', data: { chartType: 'pie', title: '用户来源分布', config: createPieChartConfig() } };
+  yield* yieldRoundRobin(
+    yieldChartChunks({
+      chartType: 'bar',
+      title: '季度营收与利润对比',
+      config: createBarChartConfig(),
+      blockId: 'chart-flow-bar',
+    }),
+    yieldChartChunks({
+      chartType: 'line',
+      title: '用户增长趋势',
+      config: createLineChartConfig(),
+      blockId: 'chart-flow-line',
+    }),
+    yieldChartChunks({
+      chartType: 'pie',
+      title: '用户来源分布',
+      config: createPieChartConfig(),
+      blockId: 'chart-flow-pie',
+    }),
+  );
   yield { type: 'thinking', data: { stage: 'done', message: '图表生成完毕' } };
   yield { type: 'done', data: null };
 }
@@ -979,30 +1168,35 @@ function* generateUserDataFlow(): Generator<SSEEvent> {
   yield { type: 'thinking', data: { stage: 'analyzing', message: '正在理解数据需求...' } };
   yield { type: 'thinking', data: { stage: 'done', message: '需求理解完成' } };
   yield { type: 'thinking', data: { stage: 'searching', message: '正在检索用户数据...' } };
-  yield* generateTextEvents('为您查询到以下用户活跃度数据：\n\n');
+  yield* generateTextEvents('为您查询到以下用户活跃度数据（表格与趋势图交叉推送）：\n\n');
   yield { type: 'thinking', data: { stage: 'done', message: '数据检索完成' } };
 
   yield { type: 'table_loading', data: { message: '正在生成用户活跃度表格...' } };
-  yield { type: 'table_data', data: mockUserTable };
-
-  yield* generateTextEvents('\n\n对应的趋势图如下：\n\n');
   yield { type: 'chart_loading', data: { message: '正在生成趋势图...' } };
-  yield { type: 'chart_data', data: { chartType: 'line', title: '用户增长趋势', config: createLineChartConfig() } };
+  yield* yieldRoundRobin(
+    yieldTableChunks(mockUserTable, 'user-flow-table'),
+    yieldChartChunks({
+      chartType: 'line',
+      title: '用户增长趋势',
+      config: createLineChartConfig(),
+      blockId: 'user-flow-line',
+    }),
+  );
   yield { type: 'thinking', data: { stage: 'done', message: '数据展示完毕' } };
   yield { type: 'done', data: null };
 }
 
 function* generateTableFlow(): Generator<SSEEvent> {
   yield { type: 'thinking', data: { stage: 'analyzing', message: '正在分析请求...' } };
-  yield* generateTextEvents('以下是为您整理的数据表格：\n\n');
+  yield* generateTextEvents('以下是为您整理的数据表格（两张表交叉推送）：\n\n');
   yield { type: 'thinking', data: { stage: 'done', message: '分析完成' } };
 
   yield { type: 'table_loading', data: { message: '正在生成销售数据表格...' } };
-  yield { type: 'table_data', data: mockSalesTable };
-
-  yield* generateTextEvents('\n\n');
   yield { type: 'table_loading', data: { message: '正在生成用户活跃度表格...' } };
-  yield { type: 'table_data', data: mockUserTable };
+  yield* yieldRoundRobin(
+    yieldTableChunks(mockSalesTable, 'table-flow-sales'),
+    yieldTableChunks(mockUserTable, 'table-flow-user'),
+  );
   yield { type: 'thinking', data: { stage: 'done', message: '表格生成完毕' } };
   yield { type: 'done', data: null };
 }

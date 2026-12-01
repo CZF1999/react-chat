@@ -54,6 +54,10 @@ export async function* streamDeepSeekChat(
   message: string,
   signal?: AbortSignal,
   history?: ChatHistoryMessage[],
+  /** 已生成的 assistant 前缀：用于中断后续写（prefill） */
+  assistantPrefix?: string,
+  /** 前端合并后的 Skill 规范，拼进 system */
+  skillsPrompt?: string,
 ): AsyncGenerator<SSEEvent> {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
   if (!apiKey) {
@@ -62,6 +66,21 @@ export async function* streamDeepSeekChat(
 
   const model = process.env.DEEPSEEK_MODEL?.trim() || 'deepseek-chat';
   const prior = normalizeHistory(history);
+  const prefix = assistantPrefix?.trim();
+  const skillExtra = skillsPrompt?.trim();
+  const systemContent = skillExtra
+    ? `${resolveSystemPrompt()}\n\n${skillExtra}`
+    : resolveSystemPrompt();
+
+  const messages: ChatHistoryMessage[] = [
+    { role: 'system', content: systemContent },
+    ...prior,
+    { role: 'user', content: message },
+  ];
+  // OpenAI 兼容 prefill：末尾带上已生成 assistant，模型从中断处继续
+  if (prefix) {
+    messages.push({ role: 'assistant', content: prefix });
+  }
 
   const response = await fetch(DEEPSEEK_URL, {
     method: 'POST',
@@ -71,11 +90,7 @@ export async function* streamDeepSeekChat(
     },
     body: JSON.stringify({
       model,
-      messages: [
-        { role: 'system', content: resolveSystemPrompt() },
-        ...prior,
-        { role: 'user', content: message },
-      ],
+      messages,
       stream: true,
     }),
     signal,

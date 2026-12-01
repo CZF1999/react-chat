@@ -67,9 +67,9 @@ pnpm dev
 ## 能力一览
 
 - 多会话 CRUD、按会话草稿、历史分页
-- SSE 流式：`thinking` / `text` / `table` / `chart` / `data_chunk`
-- 每会话独立 `AbortController`；暂停 / 继续（`resumeFrom`）/ 停止
-- ~33ms 节流刷 UI；Markdown 流式未闭合围栏修补
+- SSE 流式：`thinking` / `text` / `table` / `chart` / `data_chunk` / `incomplete`
+- 每会话独立 `AbortController`（硬停/删会话）；产品暂停 = `POST /stop_stream`；继续 = `POST /continue`
+- ~33ms 节流刷 UI；约 2.5s 半成品落库；Markdown 流式未闭合围栏修补
 - Mermaid：流式中展示源码，结束后懒加载出图
 
 ---
@@ -78,6 +78,7 @@ pnpm dev
 
 | 文档 | 用途 |
 |------|------|
+| [面试题与详解-AI问答.md](./面试题与详解-AI问答.md) | 面试官视角题库 + 三段式详解（5 年前端） |
 | [发消息全链路-面试口述.md](./发消息全链路-面试口述.md) | 点发送之后代码怎么跑 |
 | [useChatStore-面试讲解.md](./useChatStore-面试讲解.md) | Store 设计口述 |
 | [AI对话功能-完整学习文档.md](./AI对话功能-完整学习文档.md) | 端到端全景 + 简历话术 |

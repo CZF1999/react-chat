@@ -13,6 +13,7 @@ interface SessionRow {
   is_paused?: number;
   paused_message?: string | null;
   resume_event_count?: number | null;
+  active_leaf_id?: string | null;
 }
 
 interface MessageRow {
@@ -22,6 +23,9 @@ interface MessageRow {
   contentBlocks?: ChatMessage["contentBlocks"];
   thinkingStages?: ChatMessage["thinkingStages"];
   createdAt: number;
+  parentId?: string | null;
+  siblingGroupId?: string;
+  versionIndex?: number;
 }
 
 // ==================== 会话 API ====================
@@ -43,6 +47,7 @@ export async function fetchSessions(): Promise<ChatSession[]> {
       isPaused: row.is_paused === 1,
       pausedMessage: row.paused_message || undefined,
       resumeEventCount: row.resume_event_count ?? undefined,
+      activeLeafId: row.active_leaf_id ?? null,
     }),
   );
 }
@@ -84,9 +89,22 @@ export async function renameSessionAPI(
   if (!res.ok) throw new Error("重命名失败");
 }
 
+/** 更新会话当前展示叶子（分叉路径） */
+export async function updateActiveLeafAPI(
+  id: string,
+  activeLeafId: string | null,
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/sessions/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ activeLeafId }),
+  });
+  if (!res.ok) throw new Error("更新 activeLeafId 失败");
+}
+
 // ==================== 消息 API ====================
 
-/** 获取某会话的历史消息（分页） */
+/** 获取某会话的历史消息（分页；分叉场景建议一次拉大页） */
 export async function fetchMessages(
   sessionId: string,
   pageNum = 1,
@@ -110,6 +128,9 @@ export async function fetchMessages(
       thinkingStages: row.thinkingStages,
       createdAt: row.createdAt,
       isStreaming: false,
+      parentId: row.parentId ?? null,
+      siblingGroupId: row.siblingGroupId,
+      versionIndex: row.versionIndex ?? 0,
     }),
   );
   const total: number = data.total ?? messages.length;
@@ -133,15 +154,33 @@ export async function updatePauseStateAPI(
   if (!res.ok) throw new Error("更新暂停状态失败");
 }
 
-/** 批量保存消息（覆盖该会话的所有消息） */
+/** 请求后端优雅停止指定消息的 SSE（DeepSeek 风格 stop_stream） */
+export async function stopStreamAPI(
+  sessionId: string,
+  messageId: string,
+): Promise<{ success: boolean; found: boolean; eventCount?: number }> {
+  const res = await fetch(`${API_BASE}/chat/stop_stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId, messageId }),
+  });
+  if (!res.ok) throw new Error("stop_stream 失败");
+  return res.json();
+}
+
+/** 批量保存消息（覆盖该会话的所有消息，含全部分支） */
 export async function saveMessagesAPI(
   sessionId: string,
   messages: ChatMessage[],
+  activeLeafId?: string | null,
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({
+      messages,
+      ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    }),
   });
   if (!res.ok) throw new Error("保存消息失败");
 }

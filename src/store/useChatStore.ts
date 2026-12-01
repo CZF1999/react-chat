@@ -5,9 +5,6 @@ import type {
   MessageContent,
   ThinkingStage,
   TextContent,
-  TableContent,
-  ChartContent,
-  SSEDataChunkData,
 } from "@/types/chat";
 import {
   API_BASE,
@@ -18,27 +15,32 @@ import {
   fetchMessages,
   saveMessagesAPI,
   updatePauseStateAPI,
+  updateActiveLeafAPI,
+  stopStreamAPI,
 } from "@/api/chat";
-import { devtools } from 'zustand/middleware';
+import { devtools } from "zustand/middleware";
+import {
+  buildChatHistory,
+  contentBlocksToPlainText,
+  getCurrentRoundUserMessage,
+} from "@/utils/chatHistory";
+import {
+  getActivePath,
+  leafForUserVersion,
+  linkLinearParents,
+  nextVersionIndex,
+  resolveActiveLeafId,
+} from "@/utils/chatBranch";
+import { composeSkillPrompt } from "@/utils/composeSkillPrompt";
+import {
+  consumeChatSSE,
+  rebuildBlockIdMap,
+} from "@/utils/consumeChatSSE";
+
+/** 全量拉取分叉节点，避免旁支被分页截断 */
+const BRANCH_LOAD_PAGE_SIZE = 5000;
+
 // ==================== 模块级闭包（不可序列化） ====================
-
-/** 发给 DeepSeek 的多轮历史条数上限（不含当前 user 消息） */
-const CHAT_HISTORY_LIMIT = 20;
-
-type ChatHistoryItem = { role: "user" | "assistant"; content: string };
-
-/** 从会话已有消息提取纯文本历史（排除空内容 / 流式占位） */
-function buildChatHistory(messages: ChatMessage[]): ChatHistoryItem[] {
-  return messages
-    .filter(
-      (m) =>
-        (m.role === "user" || m.role === "assistant") &&
-        Boolean(m.content?.trim()) &&
-        !m.isStreaming,
-    )
-    .slice(-CHAT_HISTORY_LIMIT)
-    .map((m) => ({ role: m.role, content: m.content.trim() }));
-}
 
 /** 每个会话独立的 AbortController，支持多 SSE 连接并发 */
 const abortControllers = new Map<string, AbortController>();
@@ -46,11 +48,39 @@ const abortControllers = new Map<string, AbortController>();
 /** 暂停时保存已消费的 SSE 事件数，用于继续回复时跳过 */
 const resumeEventCounts = new Map<string, number>();
 
-/** 当前流式会话的实时事件计数（由 throttledFlush 更新，pauseStreaming 读取） */
+/** 当前流式会话的实时事件计数 */
 const streamEventCounts = new Map<string, number>();
+
+/** 流式中节流落库时间戳 */
+const lastPersistAt = new Map<string, number>();
+const PERSIST_INTERVAL_MS = 2500;
+
+/** 每个会话的流式世代：防止旧 sendMessage finally 踩踏 resume */
+const streamEpochs = new Map<string, number>();
+function bumpStreamEpoch(sessionId: string): number {
+  const next = (streamEpochs.get(sessionId) || 0) + 1;
+  streamEpochs.set(sessionId, next);
+  return next;
+}
+function getStreamEpoch(sessionId: string): number {
+  return streamEpochs.get(sessionId) || 0;
+}
 
 let idCounter = 0;
 const generateId = (prefix: string) => `${prefix}_${++idCounter}_${Date.now()}`;
+
+function scheduleThrottledPersist(
+  getState: () => ChatStoreState,
+  sessionId: string,
+) {
+  const now = Date.now();
+  const last = lastPersistAt.get(sessionId) || 0;
+  if (now - last < PERSIST_INTERVAL_MS) return;
+  lastPersistAt.set(sessionId, now);
+
+  // 仅节流落半成品消息；pause 元数据留给 stop_stream / SSE 收尾再写
+  void getState().persistMessages(sessionId);
+}
 
 // ==================== Store 类型 ====================
 
@@ -75,6 +105,8 @@ interface ChatStoreState {
 
   // ---- 输入草稿 ----
   setDraftInput: (sessionId: string, value: string) => void;
+  /** 设置本会话勾选的 Skill */
+  setSessionSkills: (sessionId: string, skillIds: string[]) => void;
 
   // ---- 消息操作 ----
   loadMessages: (sessionId: string) => Promise<void>;
@@ -91,9 +123,27 @@ interface ChatStoreState {
   persistMessages: (sessionId: string) => Promise<void>;
 
   // ---- 流式控制 ----
-  sendMessage: (sessionId: string, content: string) => Promise<void>;
-  /** 暂停流式输出（保留部分回复，可继续） */
-  pauseStreaming: (sessionId: string) => void;
+  sendMessage: (
+    sessionId: string,
+    content: string,
+    options?: { reuseUser?: ChatMessage },
+  ) => Promise<void>;
+  /**
+   * 编辑历史用户消息并重新提问：创建同轮兄弟版本（保留旧答案），再流式生成新回复。
+   */
+  editAndResend: (
+    sessionId: string,
+    messageId: string,
+    newContent: string,
+  ) => Promise<void>;
+  /** 切换同轮用户消息版本（UI: < n / N >） */
+  switchMessageVersion: (
+    sessionId: string,
+    siblingGroupId: string,
+    versionIndex: number,
+  ) => Promise<void>;
+  /** 暂停流式输出（stop_stream 优雅停流，保留半成品可继续） */
+  pauseStreaming: (sessionId: string) => Promise<void>;
   /** 继续被暂停的流式输出 */
   resumeStreaming: (sessionId: string) => Promise<void>;
   stopStreaming: (sessionId: string) => void;
@@ -125,10 +175,13 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     try {
       const sessions = await fetchSessions();
       if (sessions.length > 0) {
+        const activeId = sessions[0].id;
         set({
           sessions,
-          activeSessionId: sessions[0].id,
+          activeSessionId: activeId,
         });
+        // 刷新后自动加载消息，避免 paused 会话缺 user 文案导致继续静默失败
+        await get().loadMessages(activeId);
       } else {
         // 后端无会话，创建一个
         await get().createSession("新对话");
@@ -162,11 +215,41 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
   loadMessages: async (sessionId: string) => {
     set({ isLoadingMessages: true });
     try {
-      const { messages, hasMoreOlder } = await fetchMessages(sessionId);
+      const { messages: raw, hasMoreOlder } = await fetchMessages(
+        sessionId,
+        1,
+        BRANCH_LOAD_PAGE_SIZE,
+      );
+      const messages = linkLinearParents(raw);
       set((state) => ({
-        sessions: state.sessions.map((s) =>
-          s.id === sessionId ? { ...s, messages, hasMoreOlder } : s,
-        ),
+        sessions: state.sessions.map((s) => {
+          if (s.id !== sessionId) return s;
+          const activeLeafId = resolveActiveLeafId(messages, s.activeLeafId);
+          const path = getActivePath(messages, activeLeafId);
+          const userMsg = getCurrentRoundUserMessage(path);
+          const lastAssistant = [...path]
+            .reverse()
+            .find((m) => m.role === "assistant");
+          // 刷新后：若会话曾暂停/软中断，恢复继续生成所需元数据
+          if (s.isPaused && typeof s.resumeEventCount === "number") {
+            resumeEventCounts.set(sessionId, s.resumeEventCount);
+          }
+          return {
+            ...s,
+            messages,
+            activeLeafId,
+            hasMoreOlder,
+            isStreaming: false,
+            // 刷新后保留暂停/失败态，供「继续生成」按钮使用
+            isPaused: s.isPaused,
+            streamFailed: s.streamFailed,
+            pausedAssistantId:
+              s.pausedAssistantId || lastAssistant?.id,
+            pausedParentMessageId:
+              s.pausedParentMessageId || userMsg?.id,
+            pausedMessage: s.pausedMessage || userMsg?.content,
+          };
+        }),
       }));
     } catch (err) {
       console.error("[store] 加载历史消息失败:", err);
@@ -179,6 +262,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
   loadMoreMessages: async (sessionId: string) => {
     const session = get().getSession(sessionId);
+    // 分叉方案一次拉全量；已全量则不再分页
     if (!session || session.isLoadingOlder || !session.hasMoreOlder) return 0;
 
     set((state) => ({
@@ -188,28 +272,26 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }));
 
     try {
-      const pageNum = Math.floor(session.messages.length / 10) + 1;
-      const { messages, hasMoreOlder } = await fetchMessages(
+      const { messages: raw, hasMoreOlder } = await fetchMessages(
         sessionId,
-        pageNum,
-        10,
+        1,
+        BRANCH_LOAD_PAGE_SIZE,
       );
-      let addedCount = 0;
+      const linked = linkLinearParents(raw);
       set((state) => ({
         sessions: state.sessions.map((s) => {
           if (s.id !== sessionId) return s;
-          const existingIds = new Set(s.messages.map((m) => m.id));
-          const uniqueOlder = messages.filter((m) => !existingIds.has(m.id));
-          addedCount = uniqueOlder.length;
+          const activeLeafId = resolveActiveLeafId(linked, s.activeLeafId);
           return {
             ...s,
-            messages: [...uniqueOlder, ...s.messages],
+            messages: linked,
+            activeLeafId,
             hasMoreOlder,
             isLoadingOlder: false,
           };
         }),
       }));
-      return addedCount;
+      return 0;
     } catch (err) {
       console.error("[store] 加载更早消息失败:", err);
       set((state) => ({
@@ -228,7 +310,11 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     if (!session || session.messages.length === 0) return;
 
     try {
-      await saveMessagesAPI(sessionId, session.messages);
+      await saveMessagesAPI(
+        sessionId,
+        session.messages,
+        session.activeLeafId ?? null,
+      );
     } catch (err) {
       console.error("[store] 持久化消息失败:", err);
     }
@@ -256,6 +342,8 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       updatedAt: now,
       isStreaming: false,
       draftInput: "",
+      activeLeafId: null,
+      selectedSkillIds: [],
     };
     set((state) => ({
       sessions: [...state.sessions, newSession],
@@ -265,7 +353,15 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
   },
 
   deleteSession: async (id: string) => {
-    // 先终止 SSE 连接
+    // 尽量通知后端停流，再强制 abort 本地连接
+    const session = get().getSession(id);
+    const lastMsg = session?.messages[session.messages.length - 1];
+    const messageId =
+      session?.pausedAssistantId ||
+      (lastMsg?.role === "assistant" ? lastMsg.id : undefined);
+    if (messageId) {
+      stopStreamAPI(id, messageId).catch(() => {});
+    }
     const ctrl = abortControllers.get(id);
     if (ctrl) {
       ctrl.abort();
@@ -324,6 +420,16 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }));
   },
 
+  setSessionSkills: (sessionId: string, skillIds: string[]) => {
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId
+          ? { ...s, selectedSkillIds: [...skillIds], updatedAt: Date.now() }
+          : s,
+      ),
+    }));
+  },
+
   // ---- 消息操作 ----
 
   flushMessages: (
@@ -340,6 +446,10 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         const { messages } = s;
         const lastIdx = messages.length - 1;
         const targetMsg = messages[lastIdx];
+        const derivedContent = contentBlocks
+          .filter((b): b is TextContent => b.type === "text")
+          .map((b) => b.text)
+          .join("");
 
         // 快速路径：assistant 消息保证是最后一条（sendMessage 保证）
         if (targetMsg && targetMsg.id === localId && targetMsg.role === "assistant") {
@@ -348,10 +458,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
             ...targetMsg,
             contentBlocks: [...contentBlocks],
             thinkingStages: [...thinkingStages],
-            content: contentBlocks
-              .filter((b): b is TextContent => b.type === "text")
-              .map((b) => b.text)
-              .join(""),
+            content: derivedContent,
             isStreaming,
           };
           return {
@@ -370,10 +477,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
           ...updatedMessages[idx],
           contentBlocks: [...contentBlocks],
           thinkingStages: [...thinkingStages],
-          content: contentBlocks
-            .filter((b): b is TextContent => b.type === "text")
-            .map((b) => b.text)
-            .join(""),
+          content: derivedContent,
           isStreaming,
         };
         return {
@@ -384,24 +488,53 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         };
       }),
     }));
-  },
 
+    // 流式过程中节流落库，刷新后可恢复半成品
+    if (isStreaming) {
+      scheduleThrottledPersist(get, sessionId);
+    }
+  },
   // ---- 流式控制 ----
-  sendMessage: async (sessionId: string, content: string) => {
+  sendMessage: async (
+    sessionId: string,
+    content: string,
+    options?: { reuseUser?: ChatMessage },
+  ) => {
     const session = get().getSession(sessionId);
     if (!session) return;
     if (!content.trim()) return;
 
+    const epoch = bumpStreamEpoch(sessionId);
     const localId = generateId("msg");
-    // 在写入本轮 user/assistant 之前截取历史，供 DeepSeek 多轮
-    const history = buildChatHistory(session.messages);
+    const reuseUser = options?.reuseUser;
+    const parentMessageId = reuseUser?.id ?? generateId("msg");
 
-    // Step 1: 添加用户消息 + AI 占位消息
-    const userMsg: ChatMessage = {
-      id: generateId("msg"),
+    // history 只用 active path（编辑重问：路径止于新 user 的 parent）
+    const historyLeafId = reuseUser
+      ? (reuseUser.parentId ?? null)
+      : (session.activeLeafId ?? null);
+    const history = buildChatHistory(
+      historyLeafId
+        ? getActivePath(session.messages, historyLeafId)
+        : [],
+    );
+
+    const isFirstUser =
+      !reuseUser &&
+      session.messages.filter((m) => m.role === "user").length === 0;
+
+    const userParentId = reuseUser
+      ? (reuseUser.parentId ?? null)
+      : (session.activeLeafId ?? null);
+
+    const userMsg: ChatMessage = reuseUser ?? {
+      id: parentMessageId,
       role: "user",
       content,
       createdAt: Date.now(),
+      parentId: userParentId,
+      siblingGroupId: parentMessageId,
+      versionIndex: 0,
     };
     const assistantMsg: ChatMessage = {
       id: localId,
@@ -411,59 +544,74 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       thinkingStages: [],
       isStreaming: true,
       createdAt: Date.now(),
+      parentId: parentMessageId,
+      siblingGroupId: localId,
+      versionIndex: 0,
     };
 
     set((state) => ({
       sessions: state.sessions.map((s) => {
         if (s.id !== sessionId) return s;
+        const nextMessages = reuseUser
+          ? [...s.messages, assistantMsg]
+          : [...s.messages, userMsg, assistantMsg];
         return {
           ...s,
-          messages: [...s.messages, userMsg, assistantMsg],
+          messages: nextMessages,
+          activeLeafId: localId,
           isStreaming: true,
+          isPaused: false,
+          streamFailed: false,
+          pausedMessage: content,
+          pausedAssistantId: localId,
+          pausedParentMessageId: parentMessageId,
           updatedAt: Date.now(),
         };
       }),
     }));
 
-    // Step 2: SSE 流式请求（支持断线重连，最多 3 次）
+    if (isFirstUser) {
+      const title = content.trim().slice(0, 20) || "新对话";
+      void get().renameSession(sessionId, title);
+    }
+
     const MAX_RETRIES = 3;
     const RETRY_DELAYS = [1000, 2000, 4000];
-
-    // 追踪当前流式状态（在重试循环外声明，保留最终状态）
     const contentBlocks: MessageContent[] = [];
     const thinkingStages: ThinkingStage[] = [];
-    let pendingLoadingBlock: {
-      type: "table" | "chart";
-      message: string;
-    } | null = null;
     let lastFlushTime = 0;
     let pendingFlush = false;
-    const blockIdMap = new Map<string, number>();
+    let sseEventCount = 0;
+    const FLUSH_INTERVAL_MS = 33;
+
+    const throttledFlush = () => {
+      // 用户已 pause：不再把 isStreaming 刷回 true
+      if (get().getSession(sessionId)?.isPaused) return;
+      const now = Date.now();
+      if (now - lastFlushTime >= FLUSH_INTERVAL_MS) {
+        lastFlushTime = now;
+        get().flushMessages(
+          sessionId,
+          localId,
+          contentBlocks,
+          thinkingStages,
+          true,
+        );
+        pendingFlush = false;
+      } else {
+        pendingFlush = true;
+      }
+    };
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      // ---- 重试：重置局部状态 ----
       if (attempt > 0) {
-        contentBlocks.length = 0;
-        thinkingStages.length = 0;
-        pendingLoadingBlock = null;
-        blockIdMap.clear();
-        lastFlushTime = 0;
-        pendingFlush = false;
-
-        contentBlocks.push({
-          type: "text",
-          text: `\n\n🔄 连接断开，正在重连...（${attempt}/${MAX_RETRIES}）\n\n`,
-        });
-
+        // 不清空已展示内容：带 resumeFrom 续传
         set((state) => ({
           sessions: state.sessions.map((s) =>
             s.id === sessionId ? { ...s, isReconnecting: true } : s,
           ),
         }));
-        get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, true);
-
         await new Promise((r) => setTimeout(r, RETRY_DELAYS[attempt - 1]));
-
         set((state) => ({
           sessions: state.sessions.map((s) =>
             s.id === sessionId ? { ...s, isReconnecting: false } : s,
@@ -471,364 +619,330 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         }));
       }
 
-      // ---- 创建独立的 AbortController ----
       const controller = new AbortController();
       abortControllers.set(sessionId, controller);
+      const resumeFrom = attempt > 0 ? sseEventCount : 0;
+      const assistantPrefix =
+        attempt > 0 ? contentBlocksToPlainText(contentBlocks) : undefined;
+      const skillsPrompt =
+        composeSkillPrompt(
+          get().getSession(sessionId)?.selectedSkillIds,
+        ) || undefined;
 
-      // ---- 节流状态 ----
-      const FLUSH_INTERVAL_MS = 33;
-
-      const throttledFlush = () => {
-        const now = Date.now();
-        if (now - lastFlushTime >= FLUSH_INTERVAL_MS) {
-          lastFlushTime = now;
-          get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, true);
-          pendingFlush = false;
-        } else {
-          pendingFlush = true;
-        }
-      };
-
-
-      const handleDataChunk = (chunk: SSEDataChunkData) => {
-        if (pendingLoadingBlock) pendingLoadingBlock = null;
-
-        if (chunk.chunkType === "table") {
-          if (chunk.index === 0) {
-            const idx = contentBlocks.length;
-            blockIdMap.set(chunk.blockId, idx);
-            contentBlocks.push({
-              type: "table",
-              columns: chunk.columns!,
-              data: chunk.rows || [],
-              title: chunk.title,
-            } as TableContent);
-          } else {
-            const idx = blockIdMap.get(chunk.blockId);
-            if (idx === undefined) return;
-            const block = contentBlocks[idx] as TableContent;
-            contentBlocks[idx] = {
-              ...block,
-              data: [...block.data, ...(chunk.rows || [])],
-            } as TableContent;
-          }
-        } else if (chunk.chunkType === "chart") {
-          if (chunk.index === 0) {
-            const baseConfig =
-              chunk.config ||
-              (chunk.xAxisData
-                ? {
-                  xAxis: { type: "category", data: chunk.xAxisData },
-                  series: chunk.series || [],
-                }
-                : { series: chunk.series || [] });
-            const idx = contentBlocks.length;
-            blockIdMap.set(chunk.blockId, idx);
-            contentBlocks.push({
-              type: "chart",
-              chartType: chunk.chartType!,
-              title: chunk.title,
-              config: baseConfig,
-            } as ChartContent);
-          } else {
-            const idx = blockIdMap.get(chunk.blockId);
-            if (idx === undefined) return;
-            const existing = contentBlocks[idx] as ChartContent;
-            const newSeries = [
-              ...(existing.config.series || []),
-              ...(chunk.series || []),
-            ];
-            const newXAxis = chunk.xAxisData
-              ? {
-                ...(existing.config.xAxis || {}),
-                data: [
-                  ...((existing.config.xAxis as any)?.data || []),
-                  ...chunk.xAxisData,
-                ],
-              }
-              : existing.config.xAxis;
-            contentBlocks[idx] = {
-              ...existing,
-              config: { ...existing.config, xAxis: newXAxis, series: newSeries },
-            } as ChartContent;
-          }
-        }
-      };
-
-      // ---- SSE 读取循环 ----
-      let sseEventCount = 0;
       try {
         const response = await fetch(`${API_BASE}/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: content, sessionId, history }),
+          body: JSON.stringify({
+            message: content,
+            sessionId,
+            history: attempt === 0 ? history : undefined,
+            resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
+            messageId: localId,
+            parentMessageId,
+            assistantPrefix: assistantPrefix || undefined,
+            skillsPrompt,
+          }),
           signal: controller.signal,
         });
 
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        if (!response.body) throw new Error("不支持 ReadableStream");
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder("utf-8");
-        let lineBuffer = "";
+        const blockIdMap = rebuildBlockIdMap(contentBlocks);
+        const result = await consumeChatSSE({
+          response,
+          contentBlocks,
+          thinkingStages,
+          blockIdMap,
+          generateId,
+          initialEventCount: sseEventCount,
+          onEventConsumed: (n) => {
+            sseEventCount = n;
+            streamEventCounts.set(sessionId, n);
+          },
+          onUpdate: throttledFlush,
+        });
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        sseEventCount = result.eventCount;
+        streamEventCounts.set(sessionId, sseEventCount);
 
-          const chunk = decoder.decode(value, { stream: true });
-          lineBuffer += chunk;
-          const events = lineBuffer.split("\n\n");
-          lineBuffer = events.pop() || "";
-          let hasUpdates = false;
-          for (const rawEvent of events) {
-            for (const line of rawEvent.split("\n")) {
-              if (!line.startsWith("data: ")) continue;
-
-              const payload = line.slice(6);
-              if (payload === "[DONE]") continue;
-
-              try {
-                const event = JSON.parse(payload) as {
-                  type: string;
-                  data: any;
-                };
-
-                switch (event.type) {
-                  case "thinking": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    thinkingStages.push({
-                      type: event.data.stage,
-                      message: event.data.message,
-                      timestamp: Date.now(),
-                    });
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "text": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    const textContent = event.data.content as string;
-                    const lastBlock = contentBlocks[contentBlocks.length - 1];
-                    if (lastBlock && lastBlock.type === "text") {
-                      contentBlocks[contentBlocks.length - 1] = {
-                        type: "text",
-                        text: (lastBlock as TextContent).text + textContent,
-                      };
-                    } else {
-                      contentBlocks.push({ type: "text", text: textContent });
-                    }
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "table_loading": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    pendingLoadingBlock = {
-                      type: "table",
-                      message: event.data.message,
-                    };
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "table_data": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    handleDataChunk({
-                      chunkType: "table",
-                      blockId: `table_${generateId("blk")}`,
-                      index: 0,
-                      columns: event.data.columns,
-                      rows: event.data.data,
-                      title: event.data.title,
-                    });
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "chart_loading": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    pendingLoadingBlock = {
-                      type: "chart",
-                      message: event.data.message,
-                    };
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "chart_data": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    handleDataChunk({
-                      chunkType: "chart",
-                      blockId: `chart_${generateId("blk")}`,
-                      index: 0,
-                      chartType: event.data.chartType,
-                      config: event.data.config,
-                      title: event.data.title,
-                    });
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "data_chunk": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    handleDataChunk(event.data as SSEDataChunkData);
-                    hasUpdates = true;
-                    break;
-                  }
-
-                  case "done": {
-                    sseEventCount++;
-                    streamEventCounts.set(sessionId, sseEventCount);
-                    break;
-                  }
-                }
-              } catch {
-                contentBlocks.push({ type: "text", text: payload });
-                hasUpdates = true;
-              }
-            }
-          }
-
-          if (hasUpdates) {
-            throttledFlush();
-          }
-        }
-
-        // 处理缓冲区中的最后一段
-        if (lineBuffer.trim()) {
-          for (const line of lineBuffer.split("\n")) {
-            if (line.startsWith("data: ") && line.slice(6) !== "[DONE]") {
-              const payload = line.slice(6);
-              try {
-                const event = JSON.parse(payload);
-                if (event.type === "text") {
-                  const lastBlock = contentBlocks[contentBlocks.length - 1];
-                  if (lastBlock && lastBlock.type === "text") {
-                    contentBlocks[contentBlocks.length - 1] = {
-                      type: "text",
-                      text: (lastBlock as TextContent).text + event.data.content,
-                    };
-                  } else {
-                    contentBlocks.push({ type: "text", text: event.data.content });
-                  }
-                }
-              } catch {
-                contentBlocks.push({ type: "text", text: payload });
-              }
-            }
-          }
-        }
-
-        // 排空节流中积压的最后一次刷新
         if (pendingFlush) {
-          get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, true);
+          get().flushMessages(
+            sessionId,
+            localId,
+            contentBlocks,
+            thinkingStages,
+            true,
+          );
         }
 
-        // 成功：退出重试循环
-        break;
-      } catch (err: any) {
-        // 用户主动停止：立即退出
-        if (err.name === "AbortError") {
+        // stop_stream 优雅收尾：保持暂停，不重试
+        if (result.incomplete) {
+          resumeEventCounts.set(sessionId, sseEventCount);
+          set((state) => ({
+            sessions: state.sessions.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    isPaused: true,
+                    isStreaming: false,
+                    streamFailed: false,
+                    pausedMessage: content,
+                    pausedAssistantId: localId,
+                    pausedParentMessageId: parentMessageId,
+                    resumeEventCount: sseEventCount,
+                  }
+                : s,
+            ),
+          }));
           break;
         }
+        if (result.aborted) break;
 
-        // 最后一次尝试失败：写入错误提示
+        // 后端挂掉 / 连接被掐：未收到 done
+        if (result.prematureEnd) {
+          if (attempt < MAX_RETRIES) continue;
+          resumeEventCounts.set(sessionId, sseEventCount);
+          set((state) => ({
+            sessions: state.sessions.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    streamFailed: true,
+                    isPaused: true,
+                    isStreaming: false,
+                    pausedMessage: content,
+                    pausedAssistantId: localId,
+                    pausedParentMessageId: parentMessageId,
+                    resumeEventCount: sseEventCount,
+                  }
+                : s,
+            ),
+          }));
+          break;
+        }
+        break;
+      } catch (err: any) {
+        if (err?.name === "AbortError") break;
         if (attempt === MAX_RETRIES) {
           const errMsg = err instanceof Error ? err.message : String(err);
           contentBlocks.push({
             type: "text",
             text: `\n\n❌ 重连失败（已尝试 ${MAX_RETRIES + 1} 次）：${errMsg}`,
           });
+          set((state) => ({
+            sessions: state.sessions.map((s) =>
+              s.id === sessionId
+                ? {
+                    ...s,
+                    streamFailed: true,
+                    isPaused: true,
+                    pausedMessage: content,
+                    pausedAssistantId: localId,
+                    pausedParentMessageId: parentMessageId,
+                    resumeEventCount: sseEventCount,
+                  }
+                : s,
+            ),
+          }));
+          resumeEventCounts.set(sessionId, sseEventCount);
         }
-        // 否则继续下一次重试
       } finally {
         abortControllers.delete(sessionId);
       }
     }
 
-    // ---- 最终清理（重试循环结束后执行） ----
+    // 若用户已点继续（epoch 已变），勿踩踏 resume 状态
+    if (getStreamEpoch(sessionId) !== epoch) return;
+
     const stillExists = get().getSession(sessionId);
     if (stillExists) {
-      get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, false);
+      const failed = stillExists.streamFailed;
+      const paused = stillExists.isPaused;
+      get().flushMessages(
+        sessionId,
+        localId,
+        contentBlocks,
+        thinkingStages,
+        false,
+      );
       get().persistMessages(sessionId);
+      lastPersistAt.delete(sessionId);
+
+      if (!failed && !paused) {
+        updatePauseStateAPI(sessionId, {
+          isPaused: false,
+          pausedMessage: null,
+          resumeEventCount: null,
+        }).catch(() => {});
+      } else if (failed || paused) {
+        updatePauseStateAPI(sessionId, {
+          isPaused: true,
+          pausedMessage: content,
+          resumeEventCount: streamEventCounts.get(sessionId) ?? sseEventCount,
+        }).catch(() => {});
+      }
     }
   },
 
-  pauseStreaming: (sessionId: string) => {
+  pauseStreaming: async (sessionId: string) => {
     const session = get().getSession(sessionId);
-    const ctrl = abortControllers.get(sessionId);
-    if (ctrl) {
-      // 保存当前事件计数
-      const count = streamEventCounts.get(sessionId) || 0;
-      resumeEventCounts.set(sessionId, count);
-      streamEventCounts.delete(sessionId);
-
-      ctrl.abort();
-      abortControllers.delete(sessionId);
-    }
-
-    // 找到触发流式的用户消息
-    const userMsg = session?.messages.find((m) => m.role === "user" && m.content);
+    const path = session
+      ? getActivePath(session.messages, session.activeLeafId)
+      : [];
+    const userMsg = path.length
+      ? getCurrentRoundUserMessage(path)
+      : undefined;
+    const lastAssistant = [...path]
+      .reverse()
+      .find((m) => m.role === "assistant");
+    const messageId = session?.pausedAssistantId || lastAssistant?.id;
     const pausedMessage = userMsg?.content;
+    const count = streamEventCounts.get(sessionId) || 0;
+    resumeEventCounts.set(sessionId, count);
 
-    // 标记为暂停状态
+    // 本地立刻进入暂停态，并清掉 assistant 的 isStreaming
     set((state) => ({
-      sessions: state.sessions.map((s) =>
-        s.id === sessionId
-          ? { ...s, isStreaming: false, isPaused: true, pausedMessage }
-          : s,
-      ),
+      sessions: state.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        const messages = s.messages.map((m) =>
+          messageId && m.id === messageId ? { ...m, isStreaming: false } : m,
+        );
+        return {
+          ...s,
+          messages,
+          isStreaming: false,
+          isPaused: true,
+          streamFailed: false,
+          pausedMessage,
+          pausedAssistantId: messageId ?? s.pausedAssistantId,
+          pausedParentMessageId: userMsg?.id ?? s.pausedParentMessageId,
+          resumeEventCount: count,
+        };
+      }),
     }));
 
-    // 持久化：保存部分消息 + 暂停状态到后端
-    const count = resumeEventCounts.get(sessionId);
-    get().persistMessages(sessionId);
-    updatePauseStateAPI(sessionId, {
-      isPaused: true,
-      pausedMessage: pausedMessage || null,
-      resumeEventCount: count ?? null,
-    }).catch((err) => console.error("[store] 持久化暂停状态失败:", err));
+    // 服务端优雅停流：不 abort 聊天 SSE
+    if (messageId) {
+      try {
+        const result = await stopStreamAPI(sessionId, messageId);
+        if (typeof result.eventCount === "number") {
+          resumeEventCounts.set(sessionId, result.eventCount);
+          set((state) => ({
+            sessions: state.sessions.map((s) =>
+              s.id === sessionId
+                ? { ...s, resumeEventCount: result.eventCount }
+                : s,
+            ),
+          }));
+        }
+      } catch (err) {
+        console.error("[store] stop_stream 失败:", err);
+      }
+    }
+    // 立刻落库半成品，避免刷新/重试时 DB 只有 user、找不到 assistant
+    void get().persistMessages(sessionId);
   },
 
   resumeStreaming: async (sessionId: string) => {
     const session = get().getSession(sessionId);
-    if (!session || !session.isPaused) return;
+    if (!session || (!session.isPaused && !session.streamFailed)) {
+      console.warn("[store] resumeStreaming: 会话不可续写", sessionId);
+      return;
+    }
 
-    const lastMsg = session.messages[session.messages.length - 1];
-    if (!lastMsg || lastMsg.role !== "assistant") return;
+    // 消息未加载时先拉历史，再续写
+    if (session.messages.length === 0) {
+      await get().loadMessages(sessionId);
+    }
+    const fresh = get().getSession(sessionId);
+    if (!fresh) return;
 
-    const localId = lastMsg.id;
-    const message = session.pausedMessage;
-    if (!message) return;
+    // 不要死盯 messages.at(-1)：末尾可能是 user；用 pausedAssistantId / 最近 assistant
+    const assistantMsg =
+      (fresh.pausedAssistantId
+        ? fresh.messages.find((m) => m.id === fresh.pausedAssistantId)
+        : undefined) ||
+      [...fresh.messages].reverse().find((m) => m.role === "assistant");
 
-    // 恢复已接收的内容状态
-    const contentBlocks: MessageContent[] = lastMsg.contentBlocks
-      ? [...lastMsg.contentBlocks]
+    if (!assistantMsg || assistantMsg.role !== "assistant") {
+      console.warn(
+        "[store] resumeStreaming: 找不到可续写的 assistant 消息",
+        {
+          pausedAssistantId: fresh.pausedAssistantId,
+          roles: fresh.messages.map((m) => m.role),
+        },
+      );
+      set((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId
+            ? { ...s, streamFailed: true, isPaused: true }
+            : s,
+        ),
+      }));
+      return;
+    }
+
+    const localId = assistantMsg.id;
+    const path = getActivePath(fresh.messages, fresh.activeLeafId || localId);
+    const parentMessageId =
+      fresh.pausedParentMessageId ||
+      getCurrentRoundUserMessage(path)?.id;
+    const message =
+      fresh.pausedMessage ||
+      getCurrentRoundUserMessage(path)?.content;
+
+    if (!message?.trim()) {
+      const errText = "\n\n❌ 无法续写：缺少本轮用户问题，请重新发送。";
+      const contentBlocks: MessageContent[] = assistantMsg.contentBlocks
+        ? [...assistantMsg.contentBlocks, { type: "text", text: errText }]
+        : [{ type: "text", text: errText }];
+      get().flushMessages(
+        sessionId,
+        localId,
+        contentBlocks,
+        assistantMsg.thinkingStages || [],
+        false,
+      );
+      set((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId
+            ? { ...s, streamFailed: true, isPaused: true, isStreaming: false }
+            : s,
+        ),
+      }));
+      return;
+    }
+
+    const epoch = bumpStreamEpoch(sessionId);
+    const contentBlocks: MessageContent[] = assistantMsg.contentBlocks
+      ? [...assistantMsg.contentBlocks]
       : [];
-    const thinkingStages = lastMsg.thinkingStages
-      ? [...lastMsg.thinkingStages]
+    const thinkingStages = assistantMsg.thinkingStages
+      ? [...assistantMsg.thinkingStages]
       : [];
-    // 优先用内存中的计数，其次用 session 上恢复的（刷新后场景）
     const resumeFrom =
-      resumeEventCounts.get(sessionId) || session.resumeEventCount || 0;
+      resumeEventCounts.get(sessionId) || fresh.resumeEventCount || 0;
     resumeEventCounts.delete(sessionId);
-    streamEventCounts.delete(sessionId);
+    streamEventCounts.set(sessionId, resumeFrom);
 
-    // 标记为继续中，清除后端暂停状态
     set((state) => ({
-      sessions: state.sessions.map((s) =>
-        s.id === sessionId
-          ? { ...s, isStreaming: true, isPaused: false, isReconnecting: false }
-          : s,
-      ),
+      sessions: state.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        const messages = s.messages.map((m) =>
+          m.id === localId ? { ...m, isStreaming: true } : m,
+        );
+        return {
+          ...s,
+          messages,
+          isStreaming: true,
+          isPaused: false,
+          streamFailed: false,
+          isReconnecting: false,
+          pausedMessage: message,
+          pausedAssistantId: localId,
+        };
+      }),
     }));
     updatePauseStateAPI(sessionId, {
       isPaused: false,
@@ -836,199 +950,285 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       resumeEventCount: null,
     }).catch((err) => console.error("[store] 清除暂停状态失败:", err));
 
-    // 创建独立的 AbortController
     const controller = new AbortController();
     abortControllers.set(sessionId, controller);
 
     let lastFlushTime = 0;
-    const FLUSH_INTERVAL_MS = 33;
     let pendingFlush = false;
-
+    const FLUSH_INTERVAL_MS = 33;
     const throttledFlush = () => {
+      if (get().getSession(sessionId)?.isPaused) return;
       const now = Date.now();
       if (now - lastFlushTime >= FLUSH_INTERVAL_MS) {
         lastFlushTime = now;
-        get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, true);
+        get().flushMessages(
+          sessionId,
+          localId,
+          contentBlocks,
+          thinkingStages,
+          true,
+        );
         pendingFlush = false;
       } else {
         pendingFlush = true;
       }
     };
 
-    const blockIdMap = new Map<string, number>();
-    // 从已有 contentBlocks 重建 blockIdMap
-    for (let i = 0; i < contentBlocks.length; i++) {
-      const b = contentBlocks[i];
-      if (b.type === "table") {
-        blockIdMap.set(`resume_table_${i}`, i);
-      } else if (b.type === "chart") {
-        blockIdMap.set(`resume_chart_${i}`, i);
-      }
-    }
+    const blockIdMap = rebuildBlockIdMap(contentBlocks);
+    const assistantPrefix = contentBlocksToPlainText(contentBlocks);
+    // continue 的 history：当前路径上去掉本轮 assistant
+    const history = buildChatHistory(
+      getActivePath(fresh.messages, fresh.activeLeafId || localId).filter(
+        (m) => m.id !== localId,
+      ),
+    );
 
-    const handleDataChunk = (chunk: SSEDataChunkData) => {
-      if (chunk.chunkType === "table") {
-        if (chunk.index === 0) {
-          const idx = contentBlocks.length;
-          blockIdMap.set(chunk.blockId, idx);
-          contentBlocks.push({
-            type: "table", columns: chunk.columns!,
-            data: chunk.rows || [], title: chunk.title,
-          } as TableContent);
-        } else {
-          const idx = blockIdMap.get(chunk.blockId);
-          if (idx === undefined) return;
-          const block = contentBlocks[idx] as TableContent;
-          contentBlocks[idx] = {
-            ...block,
-            data: [...block.data, ...(chunk.rows || [])],
-          } as TableContent;
-        }
-      } else if (chunk.chunkType === "chart") {
-        if (chunk.index === 0) {
-          const baseConfig = chunk.config ||
-            (chunk.xAxisData
-              ? { xAxis: { type: "category", data: chunk.xAxisData }, series: chunk.series || [] }
-              : { series: chunk.series || [] });
-          const idx = contentBlocks.length;
-          blockIdMap.set(chunk.blockId, idx);
-          contentBlocks.push({
-            type: "chart", chartType: chunk.chartType!,
-            title: chunk.title, config: baseConfig,
-          } as ChartContent);
-        } else {
-          const idx = blockIdMap.get(chunk.blockId);
-          if (idx === undefined) return;
-          const existing = contentBlocks[idx] as ChartContent;
-          const newSeries = [...(existing.config.series || []), ...(chunk.series || [])];
-          const newXAxis = chunk.xAxisData
-            ? { ...(existing.config.xAxis || {}), data: [...((existing.config.xAxis as any)?.data || []), ...chunk.xAxisData] }
-            : existing.config.xAxis;
-          contentBlocks[idx] = {
-            ...existing,
-            config: { ...existing.config, xAxis: newXAxis, series: newSeries },
-          } as ChartContent;
-        }
-      }
-    };
+    const skillsPrompt =
+      composeSkillPrompt(fresh.selectedSkillIds) || undefined;
 
     try {
-      const response = await fetch(`${API_BASE}/chat`, {
+      // DeepSeek 风格：走 /continue，半成品优先服务端 snapshot；本地作 fallback
+      const response = await fetch(`${API_BASE}/chat/continue`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, sessionId, resumeFrom }),
+        body: JSON.stringify({
+          sessionId,
+          messageId: localId,
+          fallback_to_resume: true,
+          message,
+          parentMessageId,
+          assistantPrefix: assistantPrefix || undefined,
+          resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
+          history,
+          skillsPrompt,
+        }),
         signal: controller.signal,
       });
 
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      if (!response.body) throw new Error("不支持 ReadableStream");
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let lineBuffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        lineBuffer += chunk;
-        const events = lineBuffer.split("\n\n");
-        lineBuffer = events.pop() || "";
-
-        let hasUpdates = false;
-
-        for (const rawEvent of events) {
-          for (const line of rawEvent.split("\n")) {
-            if (!line.startsWith("data: ")) continue;
-            const payload = line.slice(6);
-            if (payload === "[DONE]") continue;
-
-            try {
-              const event = JSON.parse(payload) as { type: string; data: any };
-
-              switch (event.type) {
-                case "thinking": {
-                  thinkingStages.push({ type: event.data.stage, message: event.data.message, timestamp: Date.now() });
-                  hasUpdates = true;
-                  break;
-                }
-                case "text": {
-                  const textContent = event.data.content as string;
-                  const lastBlock = contentBlocks[contentBlocks.length - 1];
-                  if (lastBlock && lastBlock.type === "text") {
-                    contentBlocks[contentBlocks.length - 1] = { type: "text", text: (lastBlock as TextContent).text + textContent };
-                  } else {
-                    contentBlocks.push({ type: "text", text: textContent });
-                  }
-                  hasUpdates = true;
-                  break;
-                }
-                case "table_data": {
-                  handleDataChunk({ chunkType: "table", blockId: `table_${generateId("blk")}`, index: 0, columns: event.data.columns, rows: event.data.data, title: event.data.title });
-                  hasUpdates = true;
-                  break;
-                }
-                case "chart_data": {
-                  handleDataChunk({ chunkType: "chart", blockId: `chart_${generateId("blk")}`, index: 0, chartType: event.data.chartType, config: event.data.config, title: event.data.title });
-                  hasUpdates = true;
-                  break;
-                }
-                case "data_chunk": {
-                  handleDataChunk(event.data as SSEDataChunkData);
-                  hasUpdates = true;
-                  break;
-                }
-                case "done": { break; }
-              }
-            } catch {
-              contentBlocks.push({ type: "text", text: payload });
-              hasUpdates = true;
-            }
-          }
-        }
-
-        if (hasUpdates) throttledFlush();
-      }
-
-      if (lineBuffer.trim()) {
-        for (const line of lineBuffer.split("\n")) {
-          if (line.startsWith("data: ") && line.slice(6) !== "[DONE]") {
-            const payload = line.slice(6);
-            try {
-              const event = JSON.parse(payload);
-              if (event.type === "text") {
-                const lastBlock = contentBlocks[contentBlocks.length - 1];
-                if (lastBlock && lastBlock.type === "text") {
-                  contentBlocks[contentBlocks.length - 1] = { type: "text", text: (lastBlock as TextContent).text + event.data.content };
-                } else {
-                  contentBlocks.push({ type: "text", text: event.data.content });
-                }
-              }
-            } catch {
-              contentBlocks.push({ type: "text", text: payload });
-            }
-          }
-        }
-      }
+      const result = await consumeChatSSE({
+        response,
+        contentBlocks,
+        thinkingStages,
+        blockIdMap,
+        generateId,
+        initialEventCount: resumeFrom,
+        onEventConsumed: (n) => streamEventCounts.set(sessionId, n),
+        onUpdate: throttledFlush,
+      });
 
       if (pendingFlush) {
-        get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, true);
+        get().flushMessages(
+          sessionId,
+          localId,
+          contentBlocks,
+          thinkingStages,
+          true,
+        );
+      }
+
+      if (result.incomplete) {
+        resumeEventCounts.set(sessionId, result.eventCount);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  isPaused: true,
+                  isStreaming: false,
+                  streamFailed: false,
+                  resumeEventCount: result.eventCount,
+                }
+              : s,
+          ),
+        }));
+      } else if (result.prematureEnd) {
+        // 后端挂掉 / 连接异常结束：可重试
+        resumeEventCounts.set(sessionId, result.eventCount);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  streamFailed: true,
+                  isPaused: true,
+                  isStreaming: false,
+                  pausedMessage: message,
+                  resumeEventCount: result.eventCount,
+                }
+              : s,
+          ),
+        }));
       }
     } catch (err: any) {
-      if (err.name !== "AbortError") {
+      if (err?.name !== "AbortError") {
         const errMsg = err instanceof Error ? err.message : String(err);
-        contentBlocks.push({ type: "text", text: `\n\n❌ 继续请求失败：${errMsg}` });
+        contentBlocks.push({
+          type: "text",
+          text: `\n\n❌ 继续请求失败：${errMsg}`,
+        });
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  streamFailed: true,
+                  isPaused: true,
+                  pausedMessage: message,
+                  resumeEventCount: streamEventCounts.get(sessionId) || resumeFrom,
+                }
+              : s,
+          ),
+        }));
+        resumeEventCounts.set(
+          sessionId,
+          streamEventCounts.get(sessionId) || resumeFrom,
+        );
       }
     } finally {
       abortControllers.delete(sessionId);
-      streamEventCounts.delete(sessionId);
-
+      if (getStreamEpoch(sessionId) !== epoch) {
+        streamEventCounts.delete(sessionId);
+        return;
+      }
       const stillExists = get().getSession(sessionId);
       if (stillExists) {
-        get().flushMessages(sessionId, localId, contentBlocks, thinkingStages, false);
+        get().flushMessages(
+          sessionId,
+          localId,
+          contentBlocks,
+          thinkingStages,
+          false,
+        );
         get().persistMessages(sessionId);
+        lastPersistAt.delete(sessionId);
+        if (!stillExists.streamFailed && !stillExists.isPaused) {
+          updatePauseStateAPI(sessionId, {
+            isPaused: false,
+            pausedMessage: null,
+            resumeEventCount: null,
+          }).catch(() => {});
+        } else if (stillExists.isPaused || stillExists.streamFailed) {
+          updatePauseStateAPI(sessionId, {
+            isPaused: true,
+            pausedMessage: message,
+            resumeEventCount:
+              streamEventCounts.get(sessionId) ||
+              resumeEventCounts.get(sessionId) ||
+              resumeFrom,
+          }).catch(() => {});
+        }
       }
+      streamEventCounts.delete(sessionId);
+    }
+  },
+
+  editAndResend: async (
+    sessionId: string,
+    messageId: string,
+    newContent: string,
+  ) => {
+    const content = newContent.trim();
+    if (!content) return;
+
+    const session = get().getSession(sessionId);
+    if (!session) return;
+
+    const edited = session.messages.find(
+      (m) => m.id === messageId && m.role === "user",
+    );
+    if (!edited) return;
+
+    // 停掉进行中的流，抬高 epoch，防止旧 finally 踩踏新分支
+    const ctrl = abortControllers.get(sessionId);
+    if (ctrl) {
+      ctrl.abort();
+      abortControllers.delete(sessionId);
+    }
+    streamEventCounts.delete(sessionId);
+    resumeEventCounts.delete(sessionId);
+    lastPersistAt.delete(sessionId);
+    bumpStreamEpoch(sessionId);
+
+    const siblingGroupId = edited.siblingGroupId || edited.id;
+    const versionIndex = nextVersionIndex(
+      session.messages,
+      siblingGroupId,
+      "user",
+    );
+    const user2Id = generateId("msg");
+    const user2: ChatMessage = {
+      id: user2Id,
+      role: "user",
+      content,
+      createdAt: Date.now(),
+      parentId: edited.parentId ?? null,
+      siblingGroupId,
+      versionIndex,
+    };
+
+    set((state) => ({
+      sessions: state.sessions.map((s) => {
+        if (s.id !== sessionId) return s;
+        return {
+          ...s,
+          messages: [...s.messages, user2],
+          activeLeafId: user2Id,
+          isStreaming: false,
+          isPaused: false,
+          streamFailed: false,
+          pausedMessage: undefined,
+          pausedAssistantId: undefined,
+          pausedParentMessageId: undefined,
+          resumeEventCount: undefined,
+          updatedAt: Date.now(),
+        };
+      }),
+    }));
+
+    await get().persistMessages(sessionId);
+    updatePauseStateAPI(sessionId, {
+      isPaused: false,
+      pausedMessage: null,
+      resumeEventCount: null,
+    }).catch((err) => console.error("[store] 清除暂停状态失败:", err));
+
+    // 复用 sendMessage：只追加 assistant，旧 user 与旁支全部保留
+    await get().sendMessage(sessionId, content, { reuseUser: user2 });
+  },
+
+  switchMessageVersion: async (
+    sessionId: string,
+    siblingGroupId: string,
+    versionIndex: number,
+  ) => {
+    const session = get().getSession(sessionId);
+    if (!session || session.isStreaming) return;
+
+    const target = session.messages.find(
+      (m) =>
+        m.role === "user" &&
+        (m.siblingGroupId || m.id) === siblingGroupId &&
+        (m.versionIndex ?? 0) === versionIndex,
+    );
+    if (!target) return;
+
+    const leafId = leafForUserVersion(session.messages, target.id);
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === sessionId
+          ? { ...s, activeLeafId: leafId, updatedAt: Date.now() }
+          : s,
+      ),
+    }));
+
+    try {
+      await updateActiveLeafAPI(sessionId, leafId);
+    } catch (err) {
+      console.error("[store] 切换版本落库失败:", err);
+      // 仍尝试全量 persist 带上 activeLeafId
+      void get().persistMessages(sessionId);
     }
   },
 
@@ -1040,13 +1240,23 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     }
     streamEventCounts.delete(sessionId);
     resumeEventCounts.delete(sessionId);
-    // 立即更新 isStreaming 状态（清除暂停标记）
+    lastPersistAt.delete(sessionId);
     set((state) => ({
       sessions: state.sessions.map((s) =>
-        s.id === sessionId ? { ...s, isStreaming: false, isPaused: false } : s,
+        s.id === sessionId
+          ? {
+              ...s,
+              isStreaming: false,
+              isPaused: false,
+              streamFailed: false,
+              pausedMessage: undefined,
+              pausedAssistantId: undefined,
+              pausedParentMessageId: undefined,
+              resumeEventCount: undefined,
+            }
+          : s,
       ),
     }));
-    // 停止时持久化消息 + 清除后端暂停状态
     get().persistMessages(sessionId);
     updatePauseStateAPI(sessionId, {
       isPaused: false,
@@ -1059,7 +1269,11 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     abortControllers.forEach((ctrl) => ctrl.abort());
     abortControllers.clear();
     set((state) => ({
-      sessions: state.sessions.map((s) => ({ ...s, isStreaming: false })),
+      sessions: state.sessions.map((s) => ({
+        ...s,
+        isStreaming: false,
+        streamFailed: false,
+      })),
     }));
   },
 })));

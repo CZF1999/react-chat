@@ -259,7 +259,9 @@ function setupSseHeaders(req: Request, res: Response): void {
   });
 ```
 
-前端 abort → 连接断开 → `req.aborted` → DeepSeek 的 `fetch` 也被 `upstreamAbort.signal` 掐断。
+前端 **硬停 / 删会话** abort → 连接断开 → `req.aborted` → DeepSeek 的 `fetch` 也被 `upstreamAbort.signal` 掐断（兜底路径）。
+
+**产品暂停不走 abort：** 前端 `POST /api/chat/stop_stream` → 后端活动流 Registry 置 stop → abort **上游**模型 → 原 SSE 推 `incomplete` + `done`（HTTP 仍 200）。详见第 8 节。
 
 ### 数据流
 
@@ -590,7 +592,7 @@ A 的 reader 仍在 → flushMessages(A, ...)   → 侧栏 A 仍显示 isStreami
 ### 设计意图 / 边界
 
 - `flushMessages` 默认假设 assistant 是 messages 最后一条（sendMessage 保证）；破坏时 findIndex 兜底。
-- 重连会**清空**已积累的 contentBlocks 再来——适合断线，不适合「暂停续传」（暂停用另一套 `resumeStreaming`）。
+- 网络重试会带 `resumeFrom` / `assistantPrefix` 在已有 blocks 上续；产品暂停走另一套 `stop_stream` / `continue`（见第 8 节）。
 
 **可怎么讲：** 流式难点不在显示字，而在半包拆帧、节流更新、错包降级、按 session 写回。
 
@@ -600,52 +602,61 @@ A 的 reader 仍在 → flushMessages(A, ...)   → 侧栏 A 仍显示 isStreami
 
 ### 这个功能做什么
 
-- **停止**：掐断连接，当前已显示内容保留，不可「继续」同一条流。
-- **暂停**：掐断连接，标记 `isPaused`，记住已消费事件数与原问题，可点「继续生成」。
-- **继续**：带 `resumeFrom` 再请求（主要对 mock 有效）。
+- **停止**：`AbortController.abort()` 掐断连接，清暂停态，不可「继续」同一条流。
+- **暂停（产品）**：`POST /api/chat/stop_stream`，**不** abort 聊天 SSE；后端停上游后原连接推 `incomplete`+`done`；本地 `isPaused` + 半成品落库，可点「继续生成」。
+- **继续**：`POST /api/chat/continue`（服务端 stopped snapshot 优先；无则客户端 `fallback_to_resume`）。
 
 ### 代码落点
 
-- Store：`stopStreaming` / `pauseStreaming` / `resumeStreaming`
-- UI：`ChatPanel` 底部按钮；`ChatMessageItem` 末条「继续生成」
-- API：`PATCH /sessions/:id/pause`
+- Store：`stopStreaming` / `pauseStreaming` / `resumeStreaming`（搜函数名）
+- UI：`ChatPanel` 页脚「继续生成/重试本轮」；气泡 `isLast` 用 msg id
+- API：`stopStreamAPI`、`continueChatAPI`；`PATCH .../pause` 仅存 pause 元数据（流中约 2.5s **只** persist messages，不再软写 pause）
 
 ### 关键实现
 
-**停止：**
+**停止（硬停，才 abort）：**
 
-```1039:1059:src/store/useChatStore.ts
-  stopStreaming: (sessionId: string) => {
-    ctrl?.abort();
-    // 清 Map 计数；isStreaming=false；isPaused=false
-    persistMessages + updatePauseStateAPI(清除暂停)
-  },
+```ts
+stopStreaming: (sessionId) => {
+  ctrl?.abort();
+  // 清 Map 计数；isStreaming=false；isPaused=false
+  persistMessages + updatePauseStateAPI(清除暂停)
+}
 ```
 
-**暂停：**
+**暂停（产品路径，不 abort SSE）：**
 
-```768:801:src/store/useChatStore.ts
-  pauseStreaming: (sessionId: string) => {
-    const count = streamEventCounts.get(sessionId) || 0;
-    resumeEventCounts.set(sessionId, count);
-    ctrl.abort();
-    // isPaused: true, pausedMessage: 某条 user content
-    persistMessages + updatePauseStateAPI({ resumeEventCount: count })
-  },
+```ts
+pauseStreaming: async (sessionId) => {
+  const count = streamEventCounts.get(sessionId) || 0;
+  // getCurrentRoundUserMessage 找本轮 user（不是 messages.find 第一条）
+  // 按 pausedAssistantId 或「最近一条 assistant」定位半成品
+  resumeEventCounts.set(sessionId, count);
+  // isPaused: true；清 assistant.isStreaming；persistMessages + pause API
+  await stopStreamAPI({ sessionId, messageId: assistant.id });
+  // 原 SSE → incomplete → consume 返回 incomplete（非 aborted）
+}
 ```
-
-`streamEventCounts` 在 SSE `switch` 里每处理一个有效事件就 `+1`，与 mock 数组下标对齐。
 
 **继续：**
 
-```818:924:src/store/useChatStore.ts
-    // 从 lastMsg 拷贝已有 contentBlocks / thinkingStages
-    const resumeFrom = resumeEventCounts.get(sessionId) || session.resumeEventCount || 0;
-    fetch(..., body: { message: pausedMessage, sessionId, resumeFrom })
-    // 继续往同一 localId 的 blocks 上追加
+```ts
+resumeStreaming: async (sessionId) => {
+  // 定位 assistant：pausedAssistantId 或从后往前找最近 assistant（不死盯 at(-1)）
+  // 拷贝 contentBlocks / thinkingStages；bump streamEpochs
+  await fetch(`${API_BASE}/chat/continue`, {
+    body: {
+      sessionId, messageId: localId,
+      // 无 snapshot 时：
+      fallback_to_resume: true,
+      message, resumeFrom, parentMessageId, assistantPrefix,
+    },
+  });
+  // consumeChatSSE 往同一 localId 的 blocks 上追加
+}
 ```
 
-注意：`resumeStreaming` **不带 history**（mock 续传不需要多轮）；且从已有 blocks 继续追加，不会再插一条新 user/assistant。
+注意：`resumeStreaming` **不带 history**；不插新 user/assistant。DeepSeek continue 用 `assistantPrefix` prefill；mock 用 `resumeFrom` 切片（越界 clamp）。
 
 ### 数据流
 
@@ -653,22 +664,24 @@ A 的 reader 仍在 → flushMessages(A, ...)   → 侧栏 A 仍显示 isStreami
 sequenceDiagram
   participant User
   participant Store
-  participant Mock as pushMockStream
+  participant API as Backend
 
   User->>Store: pauseStreaming
-  Store->>Store: 记录 resumeEventCount=N
-  Store->>Mock: abort 连接
+  Store->>Store: 记录 resumeEventCount=N + persist 半成品
+  Store->>API: POST /chat/stop_stream
+  API-->>Store: 原 SSE incomplete + done
   User->>Store: resumeStreaming
-  Store->>Mock: resumeFrom=N
-  Mock-->>Store: events.slice(N) 继续推
+  Store->>API: POST /chat/continue
+  API-->>Store: snapshot 或 fallback 续推
 ```
 
 ### 设计意图 / 边界
 
-- **DeepSeek 暂停后续传没有事件级语义**：再请求会从头生成，且当前 `resumeStreaming` 仍会把旧 blocks 留下来再往后接——真模型场景下体验不完整，代码注释已标明 mock 导向。
-- `pauseStreaming` 用 `messages.find` 找**第一条** user 消息作为 `pausedMessage`，多轮会话里可能不是「触发本轮流」的那句——已知边界。
+- **pause ≠ abort**：产品暂停优雅收尾；abort 留给停止/删会话/连接断开兜底。
+- 本轮 user 用 `getCurrentRoundUserMessage`；assistant 用 id / 最近一条，避免多轮找错。
+- DeepSeek 续写靠 prefix prefill；结构化 table/chart 块在纯文本续写场景下仍有 blockId 对齐边界。
 
-**可怎么讲：** 停止 = abort；暂停 = abort + 事件游标；继续 = mock 数组切片。
+**可怎么讲：** 停止 = abort；暂停 = stop_stream → incomplete；继续 = /continue（snapshot 或 resumeFrom/prefix）。
 
 ---
 

@@ -9,7 +9,7 @@ const router = Router();
 router.get('/', async (_req: Request, res: Response) => {
   try {
     const [rows] = await db.pool.query(
-      'SELECT id, title, created_at, updated_at, is_paused, paused_message, resume_event_count FROM sessions ORDER BY updated_at DESC'
+      'SELECT id, title, created_at, updated_at, is_paused, paused_message, resume_event_count, active_leaf_id FROM sessions ORDER BY updated_at DESC'
     );
     res.json({ sessions: rows });
   } catch (err) {
@@ -88,30 +88,57 @@ router.patch('/:id/pause', async (req: Request, res: Response) => {
   }
 });
 
-/** PATCH /api/sessions/:id - 重命名会话 */
+/** PATCH /api/sessions/:id - 重命名 / 更新 activeLeafId */
 router.patch('/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { title } = req.body as { title?: string };
+  const { title, activeLeafId } = req.body as {
+    title?: string;
+    activeLeafId?: string | null;
+  };
 
-  if (!title || !title.trim()) {
+  if (title === undefined && activeLeafId === undefined) {
+    res.status(400).json({ error: '至少提供 title 或 activeLeafId' });
+    return;
+  }
+
+  if (title !== undefined && !title.trim()) {
     res.status(400).json({ error: 'title 字段不能为空' });
     return;
   }
 
   try {
+    const fields: string[] = [];
+    const values: any[] = [];
+
+    if (title !== undefined) {
+      fields.push('title = ?');
+      values.push(title.trim());
+    }
+    if (activeLeafId !== undefined) {
+      fields.push('active_leaf_id = ?');
+      values.push(activeLeafId);
+    }
+    fields.push('updated_at = ?');
+    values.push(Date.now());
+    values.push(id);
+
     const [result] = await db.pool.query(
-      'UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?',
-      [title.trim(), Date.now(), id]
+      `UPDATE sessions SET ${fields.join(', ')} WHERE id = ?`,
+      values,
     ) as any;
 
     if (result.affectedRows === 0) {
       res.status(404).json({ error: '会话不存在' });
       return;
     }
-    res.json({ id, title: title.trim() });
+    res.json({
+      id,
+      ...(title !== undefined ? { title: title.trim() } : {}),
+      ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    });
   } catch (err) {
-    console.error('[sessions] 重命名失败:', err);
-    res.status(500).json({ error: '重命名失败' });
+    console.error('[sessions] 更新失败:', err);
+    res.status(500).json({ error: '更新失败' });
   }
 });
 
@@ -139,7 +166,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
 router.get('/:id/messages', async (req: Request, res: Response) => {
   const { id } = req.params;
   const pageNum = parseInt(req.query.pageNum as string, 10) || 1;
-  const pageSize = parseInt(req.query.pageSize as string, 10) || 2;
+  const pageSize = parseInt(req.query.pageSize as string, 10) || 10;
   const offset = (pageNum - 1) * pageSize;
 
   try {
@@ -152,7 +179,9 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
 
     // 2. 查当前页
     const [rows] = await db.pool.query(
-      'SELECT id, session_id, role, content, content_blocks, thinking_stages, created_at FROM messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?',
+      `SELECT id, session_id, role, content, content_blocks, thinking_stages, created_at,
+              parent_id, sibling_group_id, version_index
+       FROM messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?`,
       [id, pageSize, offset]
     );
 
@@ -171,6 +200,9 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
         contentBlocks: parseJSON(row.content_blocks),
         thinkingStages: parseJSON(row.thinking_stages),
         createdAt: row.created_at,
+        parentId: row.parent_id ?? null,
+        siblingGroupId: row.sibling_group_id ?? undefined,
+        versionIndex: row.version_index ?? 0,
       };
     });
 
@@ -184,7 +216,10 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
 /** POST /api/sessions/:id/messages - 批量保存消息（覆盖写入） */
 router.post('/:id/messages', async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { messages } = req.body as { messages?: any[] };
+  const { messages, activeLeafId } = req.body as {
+    messages?: any[];
+    activeLeafId?: string | null;
+  };
 
   if (!messages || !Array.isArray(messages)) {
     res.status(400).json({ error: 'messages 字段不能为空且必须为数组' });
@@ -200,10 +235,13 @@ router.post('/:id/messages', async (req: Request, res: Response) => {
       // 删除该会话的所有旧消息
       await conn.query('DELETE FROM messages WHERE session_id = ?', [id]);
 
-      // 批量插入新消息
+      // 批量插入新消息（含分叉字段；parent_id 无自 FK）
       const stmt = `
-        INSERT INTO messages (id, session_id, role, content, content_blocks, thinking_stages, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (
+          id, session_id, role, content, content_blocks, thinking_stages, created_at,
+          parent_id, sibling_group_id, version_index
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
       for (const msg of messages) {
         await conn.query(stmt, [
@@ -214,11 +252,24 @@ router.post('/:id/messages', async (req: Request, res: Response) => {
           msg.contentBlocks ? JSON.stringify(msg.contentBlocks) : null,
           msg.thinkingStages ? JSON.stringify(msg.thinkingStages) : null,
           msg.createdAt || Date.now(),
+          msg.parentId ?? null,
+          msg.siblingGroupId ?? msg.id,
+          msg.versionIndex ?? 0,
         ]);
       }
 
-      // 更新会话的 updated_at
-      await conn.query('UPDATE sessions SET updated_at = ? WHERE id = ?', [Date.now(), id]);
+      // 更新会话的 updated_at / active_leaf_id
+      if (activeLeafId !== undefined) {
+        await conn.query(
+          'UPDATE sessions SET updated_at = ?, active_leaf_id = ? WHERE id = ?',
+          [Date.now(), activeLeafId, id],
+        );
+      } else {
+        await conn.query('UPDATE sessions SET updated_at = ? WHERE id = ?', [
+          Date.now(),
+          id,
+        ]);
+      }
 
       await conn.commit();
       res.json({ success: true, count: messages.length });
