@@ -4,12 +4,24 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { sanitizeStreamingMarkdown } from '@/utils/sanitizeStreamingMarkdown';
 import { MarkdownErrorBoundary } from './ErrorBoundary';
 import { CodeBlock } from './CodeBlock';
 
 import 'katex/dist/katex.min.css';
 import 'highlight.js/styles/github-dark.css';
+
+/** 允许 KaTeX / 高亮常用标签，仍剥离 script 等危险节点 */
+const sanitizeSchema = {
+  ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [...(defaultSchema.attributes?.code || []), 'className'],
+    span: [...(defaultSchema.attributes?.span || []), 'className', 'style'],
+    div: [...(defaultSchema.attributes?.div || []), 'className', 'style'],
+  },
+};
 
 interface MarkdownRendererProps {
   content: string;
@@ -32,6 +44,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               rehypeKatex,
               // mermaid 由 MermaidBlock 渲染，避免 highlight 拆成 span 导致源码丢失
               [rehypeHighlight, { plainText: ['mermaid'] }],
+              [rehypeSanitize, sanitizeSchema],
             ]}
             components={{
               pre: ({ children }) => <>{children}</>,

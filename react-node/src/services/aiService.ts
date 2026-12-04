@@ -53,7 +53,17 @@ export interface SSEDoneEvent {
 
 export interface SSEIncompleteEvent {
   type: 'incomplete';
-  data: { reason: string; messageId?: string };
+  data: { reason: string; messageId?: number | string };
+}
+
+/** 开流后首包：服务端分配的会话内消息序号 */
+export interface SSEMetaEvent {
+  type: 'meta';
+  data: {
+    userMessageId: number;
+    messageId: number;
+    parentMessageId: number | null;
+  };
 }
 
 export interface SSEDataChunkEvent {
@@ -84,6 +94,7 @@ export type SSEEvent =
   | SSEChartDataEvent
   | SSEDataChunkEvent
   | SSEIncompleteEvent
+  | SSEMetaEvent
   | SSEDoneEvent;
 
 // ==================== Mock 表格数据 ====================

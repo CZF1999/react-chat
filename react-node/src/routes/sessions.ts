@@ -1,41 +1,81 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type Response } from 'express';
 import db from '../db.js';
+import type { AuthedRequest } from '../middleware/auth.js';
+import { assertSessionOwner } from '../services/sessionAccess.js';
 
 const router = Router();
 
-// ==================== 会话 CRUD ====================
+function paramId(id: string | string[]): string {
+  return Array.isArray(id) ? id[0] : id;
+}
 
-/** GET /api/sessions - 获取所有会话列表（不含消息，含暂停状态） */
-router.get('/', async (_req: Request, res: Response) => {
+async function guardSession(
+  req: AuthedRequest,
+  res: Response,
+  sessionId: string,
+): Promise<boolean> {
+  const userId = req.userId!;
+  const result = await assertSessionOwner(sessionId, userId);
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return false;
+  }
+  return true;
+}
+
+/** GET /api/sessions - 当前用户会话列表 */
+router.get('/', async (req: AuthedRequest, res: Response) => {
+  if (!db.pool) {
+    res.json({ sessions: [] });
+    return;
+  }
   try {
     const [rows] = await db.pool.query(
-      'SELECT id, title, created_at, updated_at, is_paused, paused_message, resume_event_count, active_leaf_id FROM sessions ORDER BY updated_at DESC'
+      `SELECT id, title, created_at, updated_at, is_paused, paused_message,
+              resume_event_count, active_leaf_id
+       FROM sessions
+       WHERE user_id = ?
+       ORDER BY updated_at DESC`,
+      [req.userId],
     );
-    res.json({ sessions: rows });
+    const sessions = (rows as any[]).map((row) => ({
+      ...row,
+      active_leaf_id:
+        row.active_leaf_id == null ? null : String(row.active_leaf_id),
+    }));
+    res.json({ sessions });
   } catch (err) {
     console.error('[sessions] 获取列表失败:', err);
     res.status(500).json({ error: '获取会话列表失败' });
   }
 });
 
-/** POST /api/sessions - 创建新会话 */
-router.post('/', async (req: Request, res: Response) => {
+/** POST /api/sessions - 创建新会话（绑定 user_id） */
+router.post('/', async (req: AuthedRequest, res: Response) => {
   const { id, title } = req.body as { id?: string; title?: string };
 
   if (!id || !title) {
     res.status(400).json({ error: 'id 和 title 字段不能为空' });
     return;
   }
+  if (!db.pool) {
+    res.status(503).json({ error: '数据库不可用' });
+    return;
+  }
 
   try {
     const now = Date.now();
     await db.pool.query(
-      'INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)',
-      [id, title || '新对话', now, now]
+      'INSERT INTO sessions (id, title, created_at, updated_at, user_id, next_message_seq) VALUES (?, ?, ?, ?, ?, 1)',
+      [id, title || '新对话', now, now, req.userId],
     );
-    res.json({ id, title: title || '新对话', created_at: now, updated_at: now });
+    res.json({
+      id,
+      title: title || '新对话',
+      created_at: now,
+      updated_at: now,
+    });
   } catch (err: any) {
-    // 重复 ID 插入
     if (err.code === 'ER_DUP_ENTRY') {
       res.status(409).json({ error: '会话 ID 已存在' });
       return;
@@ -45,14 +85,20 @@ router.post('/', async (req: Request, res: Response) => {
   }
 });
 
-/** PATCH /api/sessions/:id/pause - 更新暂停状态 */
-router.patch('/:id/pause', async (req: Request, res: Response) => {
-  const { id } = req.params;
+router.patch('/:id/pause', async (req: AuthedRequest, res: Response) => {
+  const id = paramId(req.params.id);
+  if (!(await guardSession(req, res, id))) return;
+
   const { isPaused, pausedMessage, resumeEventCount } = req.body as {
     isPaused?: boolean;
     pausedMessage?: string | null;
     resumeEventCount?: number | null;
   };
+
+  if (!db.pool) {
+    res.json({ success: true });
+    return;
+  }
 
   try {
     const fields: string[] = [];
@@ -75,8 +121,9 @@ router.patch('/:id/pause', async (req: Request, res: Response) => {
       fields.push('updated_at = ?');
       values.push(Date.now());
       values.push(id);
+      values.push(req.userId);
       await db.pool.query(
-        `UPDATE sessions SET ${fields.join(', ')} WHERE id = ?`,
+        `UPDATE sessions SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`,
         values,
       );
     }
@@ -88,21 +135,29 @@ router.patch('/:id/pause', async (req: Request, res: Response) => {
   }
 });
 
-/** PATCH /api/sessions/:id - 重命名 / 更新 activeLeafId */
-router.patch('/:id', async (req: Request, res: Response) => {
-  const { id } = req.params;
+router.patch('/:id', async (req: AuthedRequest, res: Response) => {
+  const id = paramId(req.params.id);
+  if (!(await guardSession(req, res, id))) return;
+
   const { title, activeLeafId } = req.body as {
     title?: string;
-    activeLeafId?: string | null;
+    activeLeafId?: string | number | null;
   };
 
   if (title === undefined && activeLeafId === undefined) {
     res.status(400).json({ error: '至少提供 title 或 activeLeafId' });
     return;
   }
-
   if (title !== undefined && !title.trim()) {
     res.status(400).json({ error: 'title 字段不能为空' });
+    return;
+  }
+  if (!db.pool) {
+    res.json({
+      id,
+      ...(title !== undefined ? { title: title.trim() } : {}),
+      ...(activeLeafId !== undefined ? { activeLeafId } : {}),
+    });
     return;
   }
 
@@ -116,16 +171,21 @@ router.patch('/:id', async (req: Request, res: Response) => {
     }
     if (activeLeafId !== undefined) {
       fields.push('active_leaf_id = ?');
-      values.push(activeLeafId);
+      const leaf =
+        activeLeafId === null || activeLeafId === ''
+          ? null
+          : Number(activeLeafId);
+      values.push(leaf != null && Number.isFinite(leaf) ? leaf : null);
     }
     fields.push('updated_at = ?');
     values.push(Date.now());
     values.push(id);
+    values.push(req.userId);
 
-    const [result] = await db.pool.query(
-      `UPDATE sessions SET ${fields.join(', ')} WHERE id = ?`,
+    const [result] = (await db.pool.query(
+      `UPDATE sessions SET ${fields.join(', ')} WHERE id = ? AND user_id = ?`,
       values,
-    ) as any;
+    )) as any;
 
     if (result.affectedRows === 0) {
       res.status(404).json({ error: '会话不存在' });
@@ -142,12 +202,19 @@ router.patch('/:id', async (req: Request, res: Response) => {
   }
 });
 
-/** DELETE /api/sessions/:id - 删除会话（CASCADE 自动删除消息） */
-router.delete('/:id', async (req: Request, res: Response) => {
-  const { id } = req.params;
+router.delete('/:id', async (req: AuthedRequest, res: Response) => {
+  const id = paramId(req.params.id);
+  if (!(await guardSession(req, res, id))) return;
+  if (!db.pool) {
+    res.json({ success: true });
+    return;
+  }
 
   try {
-    const [result] = await db.pool.query('DELETE FROM sessions WHERE id = ?', [id]) as any;
+    const [result] = (await db.pool.query(
+      'DELETE FROM sessions WHERE id = ? AND user_id = ?',
+      [id, req.userId],
+    )) as any;
 
     if (result.affectedRows === 0) {
       res.status(404).json({ error: '会话不存在' });
@@ -156,52 +223,59 @@ router.delete('/:id', async (req: Request, res: Response) => {
     res.json({ success: true });
   } catch (err) {
     console.error('[sessions] 删除失败:', err);
-    res.status(500).json({ error: '删除失败' });
+    res.status(500).json({ error: '删除会话失败' });
   }
 });
 
-// ==================== 消息操作 ====================
+router.get('/:id/messages', async (req: AuthedRequest, res: Response) => {
+  const id = paramId(req.params.id);
+  if (!(await guardSession(req, res, id))) return;
+  if (!db.pool) {
+    res.json({ messages: [], total: 0 });
+    return;
+  }
 
-/** GET /api/sessions/:id/messages - 获取某会话的消息（分页） */
-router.get('/:id/messages', async (req: Request, res: Response) => {
-  const { id } = req.params;
   const pageNum = parseInt(req.query.pageNum as string, 10) || 1;
   const pageSize = parseInt(req.query.pageSize as string, 10) || 10;
   const offset = (pageNum - 1) * pageSize;
 
   try {
-    // 1. 查总数
     const [countRows] = await db.pool.query(
       'SELECT COUNT(*) AS total FROM messages WHERE session_id = ?',
-      [id]
+      [id],
     );
     const total = (countRows as any[])[0]?.total ?? 0;
 
-    // 2. 查当前页
     const [rows] = await db.pool.query(
       `SELECT id, session_id, role, content, content_blocks, thinking_stages, created_at,
               parent_id, sibling_group_id, version_index
        FROM messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?`,
-      [id, pageSize, offset]
+      [id, pageSize, offset],
     );
 
-    // 将 DB 行转为 ChatMessage 格式
     const messages = (rows as any[]).map((row) => {
       const parseJSON = (val: any) => {
         if (val === null || val === undefined) return undefined;
         if (typeof val === 'object') return val;
-        try { return JSON.parse(val); } catch { return undefined; }
+        try {
+          return JSON.parse(val);
+        } catch {
+          return undefined;
+        }
       };
 
       return {
-        id: row.id,
+        id: String(row.id),
         role: row.role,
         content: row.content,
         contentBlocks: parseJSON(row.content_blocks),
         thinkingStages: parseJSON(row.thinking_stages),
         createdAt: row.created_at,
-        parentId: row.parent_id ?? null,
-        siblingGroupId: row.sibling_group_id ?? undefined,
+        parentId: row.parent_id == null ? null : String(row.parent_id),
+        siblingGroupId:
+          row.sibling_group_id == null
+            ? undefined
+            : String(row.sibling_group_id),
         versionIndex: row.version_index ?? 0,
       };
     });
@@ -213,29 +287,30 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
   }
 });
 
-/** POST /api/sessions/:id/messages - 批量保存消息（覆盖写入） */
-router.post('/:id/messages', async (req: Request, res: Response) => {
-  const { id } = req.params;
+router.post('/:id/messages', async (req: AuthedRequest, res: Response) => {
+  const id = paramId(req.params.id);
+  if (!(await guardSession(req, res, id))) return;
+
   const { messages, activeLeafId } = req.body as {
     messages?: any[];
-    activeLeafId?: string | null;
+    activeLeafId?: string | number | null;
   };
 
   if (!messages || !Array.isArray(messages)) {
     res.status(400).json({ error: 'messages 字段不能为空且必须为数组' });
     return;
   }
+  if (!db.pool) {
+    res.status(503).json({ error: '数据库不可用' });
+    return;
+  }
 
   try {
-    // 使用事务：先删旧消息，再批量插入
     const conn = await db.pool.getConnection();
     try {
       await conn.beginTransaction();
-
-      // 删除该会话的所有旧消息
       await conn.query('DELETE FROM messages WHERE session_id = ?', [id]);
 
-      // 批量插入新消息（含分叉字段；parent_id 无自 FK）
       const stmt = `
         INSERT INTO messages (
           id, session_id, role, content, content_blocks, thinking_stages, created_at,
@@ -243,32 +318,59 @@ router.post('/:id/messages', async (req: Request, res: Response) => {
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
+      let maxId = 0;
       for (const msg of messages) {
+        const mid = Number(msg.id);
+        if (!Number.isFinite(mid) || String(msg.id).startsWith('temp_')) {
+          continue;
+        }
+        maxId = Math.max(maxId, mid);
+        const parent =
+          msg.parentId == null || msg.parentId === ''
+            ? null
+            : Number(msg.parentId);
+        const sibling =
+          msg.siblingGroupId == null || msg.siblingGroupId === ''
+            ? mid
+            : Number(msg.siblingGroupId);
         await conn.query(stmt, [
-          msg.id,
+          mid,
           id,
           msg.role,
           msg.content || '',
           msg.contentBlocks ? JSON.stringify(msg.contentBlocks) : null,
           msg.thinkingStages ? JSON.stringify(msg.thinkingStages) : null,
           msg.createdAt || Date.now(),
-          msg.parentId ?? null,
-          msg.siblingGroupId ?? msg.id,
+          parent != null && Number.isFinite(parent) ? parent : null,
+          sibling != null && Number.isFinite(sibling) ? sibling : mid,
           msg.versionIndex ?? 0,
         ]);
       }
 
-      // 更新会话的 updated_at / active_leaf_id
-      if (activeLeafId !== undefined) {
+      const leaf =
+        activeLeafId === undefined
+          ? undefined
+          : activeLeafId === null || activeLeafId === ''
+            ? null
+            : Number(activeLeafId);
+      const nextSeq = maxId + 1;
+
+      if (leaf !== undefined) {
         await conn.query(
-          'UPDATE sessions SET updated_at = ?, active_leaf_id = ? WHERE id = ?',
-          [Date.now(), activeLeafId, id],
+          'UPDATE sessions SET updated_at = ?, active_leaf_id = ?, next_message_seq = GREATEST(next_message_seq, ?) WHERE id = ? AND user_id = ?',
+          [
+            Date.now(),
+            leaf != null && Number.isFinite(leaf) ? leaf : null,
+            nextSeq,
+            id,
+            req.userId,
+          ],
         );
       } else {
-        await conn.query('UPDATE sessions SET updated_at = ? WHERE id = ?', [
-          Date.now(),
-          id,
-        ]);
+        await conn.query(
+          'UPDATE sessions SET updated_at = ?, next_message_seq = GREATEST(next_message_seq, ?) WHERE id = ? AND user_id = ?',
+          [Date.now(), nextSeq, id, req.userId],
+        );
       }
 
       await conn.commit();

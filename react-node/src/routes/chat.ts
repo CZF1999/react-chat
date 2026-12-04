@@ -28,14 +28,38 @@ import {
   type ThinkingStage,
 } from '../services/streamContentAccum.js';
 import {
+  allocateMessagePair,
   buildHistoryFromLeaf,
   getMessageById,
+  nextUserVersionIndex,
+  toMessageId,
   updateSessionLeaf,
   upsertMessage,
+  type MessageId,
 } from '../services/messageStore.js';
+import { assertSessionOwner } from '../services/sessionAccess.js';
+import type { AuthedRequest } from '../middleware/auth.js';
 import db from '../db.js';
 
 const PERSIST_INTERVAL_MS = 2500;
+
+async function guardChatSession(
+  req: AuthedRequest,
+  res: Response,
+  sessionId: string,
+): Promise<boolean> {
+  const userId = req.userId;
+  if (!userId) {
+    res.status(401).json({ error: '未登录或缺少 Authorization' });
+    return false;
+  }
+  const result = await assertSessionOwner(sessionId, userId);
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return false;
+  }
+  return true;
+}
 
 const router = Router();
 
@@ -115,17 +139,13 @@ async function updateSessionPause(
   }
 }
 
-async function persistAssistantFromEntry(
-  sessionId: string,
-  messageId: string,
-  userMessageId: string | undefined,
-): Promise<void> {
-  const entry = getActiveStream(sessionId, messageId);
+async function persistAssistantFromEntry(sessionId: string): Promise<void> {
+  const entry = getActiveStream(sessionId);
   if (!entry) return;
   const content =
     entry.accumulatedText || plainTextFromBlocks(entry.contentBlocks);
   await upsertMessage({
-    id: messageId,
+    id: entry.messageId,
     sessionId,
     role: 'assistant',
     content,
@@ -134,8 +154,8 @@ async function persistAssistantFromEntry(
       ? entry.thinkingStages
       : undefined,
     createdAt: Date.now(),
-    parentId: userMessageId ?? null,
-    siblingGroupId: messageId,
+    parentId: entry.userMessageId ?? null,
+    siblingGroupId: entry.messageId,
     versionIndex: 0,
   });
   entry.lastPersistAt = Date.now();
@@ -143,13 +163,16 @@ async function persistAssistantFromEntry(
 
 function wrapTrackedPush(
   sessionId: string,
-  messageId: string,
-  userMessageId: string | undefined,
   pushEvent: (event: SSEEvent | string) => void,
 ): (event: SSEEvent | string) => void {
   return (event) => {
-    const entry = getActiveStream(sessionId, messageId);
+    const entry = getActiveStream(sessionId);
     if (entry) {
+      // meta 不进入内容累加 / eventCount
+      if (typeof event !== 'string' && event.type === 'meta') {
+        pushEvent(event);
+        return;
+      }
       applySseEventToAccum(
         event,
         entry.contentBlocks,
@@ -160,24 +183,27 @@ function wrapTrackedPush(
         if (event.type === 'text' && event.data && 'content' in event.data) {
           appendStreamText(
             sessionId,
-            messageId,
             (event.data as { content: string }).content || '',
           );
         }
         if (event.type !== 'incomplete') {
-          bumpStreamEventCount(sessionId, messageId);
+          bumpStreamEventCount(sessionId);
         }
       } else {
-        appendStreamText(sessionId, messageId, event);
-        bumpStreamEventCount(sessionId, messageId);
+        appendStreamText(sessionId, event);
+        bumpStreamEventCount(sessionId);
       }
 
       const now = Date.now();
       if (now - entry.lastPersistAt >= PERSIST_INTERVAL_MS) {
-        void persistAssistantFromEntry(sessionId, messageId, userMessageId);
+        void persistAssistantFromEntry(sessionId);
       }
-    } else if (typeof event !== 'string' && event.type !== 'incomplete') {
-      bumpStreamEventCount(sessionId, messageId);
+    } else if (
+      typeof event !== 'string' &&
+      event.type !== 'incomplete' &&
+      event.type !== 'meta'
+    ) {
+      bumpStreamEventCount(sessionId);
     }
     pushEvent(event);
   };
@@ -273,8 +299,8 @@ async function pushDeepSeekStream(options: {
   history?: ChatHistoryMessage[];
   assistantPrefix?: string;
   skillsPrompt?: string;
-  messageId?: string;
-  userMessageId?: string;
+  messageId?: MessageId;
+  userMessageId?: MessageId;
   isAborted: () => boolean;
   signal: AbortSignal;
   pushEvent: (event: SSEEvent | string) => void;
@@ -293,7 +319,7 @@ async function pushDeepSeekStream(options: {
   } = options;
 
   console.log(
-    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0} prefixLen=${assistantPrefix?.length ?? 0} skills=${skillsPrompt ? 'yes' : 'no'} messageId=${messageId || '-'} userMessageId=${userMessageId || '-'}`,
+    `[chat:deepseek] session=${sessionId || 'anonymous'} model=${process.env.DEEPSEEK_MODEL || 'deepseek-chat'} history=${history?.length ?? 0} prefixLen=${assistantPrefix?.length ?? 0} skills=${skillsPrompt ? 'yes' : 'no'} messageId=${messageId ?? '-'} userMessageId=${userMessageId ?? '-'}`,
   );
 
   try {
@@ -336,10 +362,10 @@ async function pushDeepSeekStream(options: {
 type RunStreamOptions = {
   message: string;
   sessionId: string;
-  messageId: string;
-  userMessageId?: string;
+  messageId: MessageId;
+  userMessageId?: MessageId;
   /** 本轮 user 之前的叶子；后端据此查库拼 history */
-  previousMessageId?: string | null;
+  previousMessageId?: MessageId | null;
   assistantPrefix?: string;
   skillsPrompt?: string;
   resumeFrom?: number;
@@ -353,9 +379,10 @@ type RunStreamOptions = {
   initialThinkingStages?: ThinkingStage[];
   /** 是否在开流时写入本轮 user（continue 为 false） */
   persistUser?: boolean;
-  userCreatedAt?: number;
-  userSiblingGroupId?: string;
+  userSiblingGroupId?: MessageId;
   userVersionIndex?: number;
+  /** 是否推送 meta（新发送为 true，continue 为 false） */
+  emitMeta?: boolean;
 };
 
 async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
@@ -376,25 +403,25 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
     initialContentBlocks,
     initialThinkingStages,
     persistUser = true,
-    userCreatedAt,
     userSiblingGroupId,
     userVersionIndex,
+    emitMeta = true,
   } = options;
 
   const history = await buildHistoryFromLeaf(sessionId, previousMessageId);
   console.log(
-    `[chat] history from DB: session=${sessionId} previous=${previousMessageId || '-'} len=${history.length}`,
+    `[chat] history from DB: session=${sessionId} previous=${previousMessageId ?? '-'} len=${history.length}`,
   );
 
-  if (persistUser && userMessageId) {
+  if (persistUser && userMessageId != null) {
     await upsertMessage({
       id: userMessageId,
       sessionId,
       role: 'user',
       content: message,
-      createdAt: userCreatedAt || Date.now(),
+      createdAt: Date.now(),
       parentId: previousMessageId ?? null,
-      siblingGroupId: userSiblingGroupId || userMessageId,
+      siblingGroupId: userSiblingGroupId ?? userMessageId,
       versionIndex: userVersionIndex ?? 0,
     });
   }
@@ -464,12 +491,18 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
   const isAborted = () =>
     entry.stopRequested || clientAborted || Boolean(req.aborted);
 
-  const trackedPush = wrapTrackedPush(
-    sessionId,
-    messageId,
-    userMessageId,
-    pushEvent,
-  );
+  const trackedPush = wrapTrackedPush(sessionId, pushEvent);
+
+  if (emitMeta && userMessageId != null) {
+    trackedPush({
+      type: 'meta',
+      data: {
+        userMessageId,
+        messageId,
+        parentMessageId: previousMessageId ?? null,
+      },
+    });
+  }
 
   let stopped = false;
   try {
@@ -522,9 +555,9 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
       // ignore
     }
   } finally {
-    await persistAssistantFromEntry(sessionId, messageId, userMessageId);
+    await persistAssistantFromEntry(sessionId);
     const shouldSnapshot = entry.stopRequested && !clientAborted;
-    unregisterStream(sessionId, messageId, {
+    unregisterStream(sessionId, {
       saveSnapshotIfStopped: shouldSnapshot,
     });
     if (!clientAborted) {
@@ -537,55 +570,79 @@ async function runRegisteredStream(options: RunStreamOptions): Promise<void> {
   }
 }
 
-// POST /api/chat - SSE 流式聊天（DeepSeek 真模型 / mock 演示双模式）
-router.post('/', async (req: Request, res: Response) => {
+// POST /api/chat - SSE 流式聊天；服务端分配会话内 message id，首包 meta 下发
+router.post('/', async (req: AuthedRequest, res: Response) => {
   const {
     message,
     sessionId,
     resumeFrom,
     demo,
-    messageId,
-    userMessageId,
+    parentMessageId,
     previousMessageId,
     assistantPrefix,
     skillsPrompt,
-    userCreatedAt,
     siblingGroupId,
-    versionIndex,
   } = req.body as {
     message?: string;
     sessionId?: string;
     resumeFrom?: number;
     demo?: boolean;
-    messageId?: string;
-    userMessageId?: string;
-    previousMessageId?: string | null;
+    parentMessageId?: string | number | null;
+    /** @deprecated 兼容旧字段名，等同 parentMessageId */
+    previousMessageId?: string | number | null;
     assistantPrefix?: string;
     skillsPrompt?: string;
-    userCreatedAt?: number;
-    siblingGroupId?: string;
-    versionIndex?: number;
+    /** 编辑重问：同轮兄弟组 id（正式序号） */
+    siblingGroupId?: string | number;
   };
 
   if (!message || typeof message !== 'string' || !message.trim()) {
     res.status(400).json({ error: 'message 字段不能为空' });
     return;
   }
-  if (!sessionId || !messageId) {
-    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+  if (!sessionId) {
+    res.status(400).json({ error: 'sessionId 不能为空' });
     return;
   }
+  if (!(await guardChatSession(req, res, sessionId))) return;
 
   const trimmed = message.trim();
   const useMock =
     demo === true || !hasDeepSeekKey() || isMockDemoMessage(trimmed);
 
+  const parentRaw =
+    parentMessageId !== undefined ? parentMessageId : previousMessageId;
+  const parentId = toMessageId(parentRaw ?? null);
+
+  let allocated: { userMessageId: MessageId; messageId: MessageId };
+  try {
+    allocated = await allocateMessagePair(sessionId);
+  } catch (err) {
+    console.error('[chat] 分配 message id 失败:', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : '分配 message id 失败',
+    });
+    return;
+  }
+
+  const groupId = toMessageId(siblingGroupId);
+  let userSiblingGroupId = allocated.userMessageId;
+  let userVersionIndex = 0;
+  if (groupId != null) {
+    userSiblingGroupId = groupId;
+    userVersionIndex = await nextUserVersionIndex(sessionId, groupId);
+  }
+
+  console.log(
+    `[chat] allocate session=${sessionId} user=${allocated.userMessageId} assistant=${allocated.messageId} parent=${parentId ?? '-'} siblingGroup=${userSiblingGroupId} v=${userVersionIndex}`,
+  );
+
   await runRegisteredStream({
     message: trimmed,
     sessionId,
-    messageId,
-    userMessageId,
-    previousMessageId: previousMessageId ?? null,
+    messageId: allocated.messageId,
+    userMessageId: allocated.userMessageId,
+    previousMessageId: parentId,
     assistantPrefix,
     skillsPrompt:
       typeof skillsPrompt === 'string' && skillsPrompt.trim()
@@ -596,27 +653,24 @@ router.post('/', async (req: Request, res: Response) => {
     req,
     res,
     persistUser: true,
-    userCreatedAt,
-    userSiblingGroupId: siblingGroupId,
-    userVersionIndex: versionIndex,
+    userSiblingGroupId,
+    userVersionIndex,
+    emitMeta: true,
   });
 });
 
-/** POST /api/chat/stop_stream - 服务端优雅停止指定消息的流 */
-router.post('/stop_stream', async (req: Request, res: Response) => {
-  const { sessionId, messageId } = req.body as {
-    sessionId?: string;
-    messageId?: string;
-  };
+/** POST /api/chat/stop_stream - 停止本会话当前活跃流 */
+router.post('/stop_stream', async (req: AuthedRequest, res: Response) => {
+  const { sessionId } = req.body as { sessionId?: string };
 
-  if (!sessionId || !messageId) {
-    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+  if (!sessionId) {
+    res.status(400).json({ error: 'sessionId 不能为空' });
     return;
   }
+  if (!(await guardChatSession(req, res, sessionId))) return;
 
-  const { found, entry } = requestStop(sessionId, messageId);
+  const { found, entry } = requestStop(sessionId);
   if (!found || !entry) {
-    // 可能已经结束；只保证 is_paused，勿清空 paused_message
     await updateSessionPause(sessionId, { isPaused: true });
     res.json({ success: true, found: false });
     return;
@@ -629,53 +683,57 @@ router.post('/stop_stream', async (req: Request, res: Response) => {
   });
 
   console.log(
-    `[chat:stop_stream] session=${sessionId} messageId=${messageId} eventCount=${entry.eventCount}`,
+    `[chat:stop_stream] session=${sessionId} messageId=${entry.messageId} eventCount=${entry.eventCount}`,
   );
   res.json({
     success: true,
     found: true,
     eventCount: entry.eventCount,
+    messageId: entry.messageId,
   });
 });
 
-/** POST /api/chat/continue - 按同 messageId 续写（SSE） */
-router.post('/continue', async (req: Request, res: Response) => {
+/** POST /api/chat/continue - 按 session 续写当前暂停的 assistant */
+router.post('/continue', async (req: AuthedRequest, res: Response) => {
   const {
     sessionId,
-    messageId,
     fallback_to_resume,
     message,
     assistantPrefix,
     resumeFrom,
-    userMessageId,
-    previousMessageId,
     demo,
     skillsPrompt,
   } = req.body as {
     sessionId?: string;
-    messageId?: string;
     fallback_to_resume?: boolean;
     message?: string;
     assistantPrefix?: string;
     resumeFrom?: number;
-    userMessageId?: string;
-    previousMessageId?: string | null;
     demo?: boolean;
     skillsPrompt?: string;
   };
 
-  if (!sessionId || !messageId) {
-    res.status(400).json({ error: 'sessionId 与 messageId 不能为空' });
+  if (!sessionId) {
+    res.status(400).json({ error: 'sessionId 不能为空' });
     return;
   }
+  if (!(await guardChatSession(req, res, sessionId))) return;
 
-  const snap = getStoppedSnapshot(sessionId, messageId);
+  const snap = getStoppedSnapshot(sessionId);
   const useFallback = Boolean(fallback_to_resume);
 
   const userMessage = snap?.userMessage || (useFallback ? message : undefined);
   if (!userMessage || !String(userMessage).trim()) {
     res.status(400).json({
       error: '无法续写：缺少半成品快照，且未提供 fallback message',
+    });
+    return;
+  }
+
+  const messageId = snap?.messageId;
+  if (messageId == null) {
+    res.status(400).json({
+      error: '无法续写：缺少 messageId（无快照）',
     });
     return;
   }
@@ -688,13 +746,11 @@ router.post('/continue', async (req: Request, res: Response) => {
   const eventCount =
     snap?.eventCount ??
     (useFallback && typeof resumeFrom === 'number' ? resumeFrom : 0);
-  const resolvedParent = snap?.userMessageId || userMessageId;
+  const resolvedParent = snap?.userMessageId;
 
   let resolvedPrevious =
-    snap?.previousMessageId !== undefined
-      ? snap.previousMessageId
-      : previousMessageId ?? null;
-  if (resolvedPrevious == null && resolvedParent) {
+    snap?.previousMessageId !== undefined ? snap.previousMessageId : null;
+  if (resolvedPrevious == null && resolvedParent != null) {
     const userRow = await getMessageById(sessionId, resolvedParent);
     resolvedPrevious = userRow?.parentId ?? null;
   }
@@ -723,7 +779,7 @@ router.post('/continue', async (req: Request, res: Response) => {
     snap?.useMock ??
     (demo === true || !hasDeepSeekKey() || isMockDemoMessage(trimmed));
 
-  clearStoppedSnapshot(sessionId, messageId);
+  clearStoppedSnapshot(sessionId);
   await updateSessionPause(sessionId, {
     isPaused: false,
     pausedMessage: null,
@@ -731,7 +787,7 @@ router.post('/continue', async (req: Request, res: Response) => {
   });
 
   console.log(
-    `[chat:continue] session=${sessionId} messageId=${messageId} prefixLen=${prefix.length} resumeFrom=${eventCount} mock=${useMock} fromSnap=${Boolean(snap)} previous=${resolvedPrevious || '-'}`,
+    `[chat:continue] session=${sessionId} messageId=${messageId} prefixLen=${prefix.length} resumeFrom=${eventCount} mock=${useMock} fromSnap=${Boolean(snap)} previous=${resolvedPrevious ?? '-'}`,
   );
 
   await runRegisteredStream({
@@ -751,6 +807,7 @@ router.post('/continue', async (req: Request, res: Response) => {
     initialContentBlocks: initialBlocks,
     initialThinkingStages: initialThinking,
     persistUser: false,
+    emitMeta: false,
   });
 });
 

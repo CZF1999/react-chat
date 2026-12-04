@@ -4,6 +4,8 @@ import chatRouter from './routes/chat.js';
 import sessionsRouter from './routes/sessions.js';
 import { initDB } from './db.js';
 import { hasDeepSeekKey } from './services/deepseekService.js';
+import { requireAuth } from './middleware/auth.js';
+import { rateLimitByUser } from './middleware/rateLimit.js';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001;
 
@@ -32,9 +34,9 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// 路由
-app.use('/api/chat', chatRouter);
-app.use('/api/sessions', sessionsRouter);
+// 鉴权 + 限流（健康检查除外）
+app.use('/api/chat', requireAuth, rateLimitByUser, chatRouter);
+app.use('/api/sessions', requireAuth, rateLimitByUser, sessionsRouter);
 
 // 健康检查
 app.get('/api/health', (_req, res) => {

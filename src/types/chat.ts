@@ -77,6 +77,7 @@ export interface ChatMessage {
 // ==================== SSE 事件类型 ====================
 
 export type SSEEventType =
+  | 'meta'
   | 'thinking'
   | 'text'
   | 'table_loading'
@@ -86,6 +87,13 @@ export type SSEEventType =
   | 'data_chunk'
   | 'incomplete'
   | 'done';
+
+/** 服务端分配的会话内消息序号 */
+export interface SSEMetaData {
+  userMessageId: number;
+  messageId: number;
+  parentMessageId: number | null;
+}
 
 export interface SSEThinkingData {
   stage: ThinkingStageType;

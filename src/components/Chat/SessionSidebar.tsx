@@ -128,7 +128,11 @@ const SessionItem = memo(function SessionItem({
 
 // ==================== SessionSidebar 容器 ====================
 
-const SessionSidebar: React.FC = () => {
+interface SessionSidebarProps {
+  onNavigate?: () => void;
+}
+
+const SessionSidebar: React.FC<SessionSidebarProps> = ({ onNavigate }) => {
   // 用 Zustand 默认的 Object.is 比较（稳定引用），不用 useShallow
   // React.memo(SessionItem) 负责按 item 阻止不必要的重渲染
   const sessions = useChatStore((s) => s.sessions);
@@ -153,8 +157,9 @@ const SessionSidebar: React.FC = () => {
   const handleSwitch = useCallback(
     (id: string) => {
       setActiveSession(id);
+      onNavigate?.();
     },
-    [setActiveSession],
+    [setActiveSession, onNavigate],
   );
 
   const handleDelete = useCallback(

@@ -28,6 +28,8 @@ pnpm dev
 
 浏览器打开：http://localhost:5173/sbsjjc?token=dev
 
+> 多用户契约：对话 API 需请求头 `Authorization: <token>`（与 `?token=` / `localStorage.token` 一致）。后端按 token 作为 `user_id` 隔离会话；无 token 返回 401，越权会话 403，过频 429。
+
 ### 2. 后端（另开终端）
 
 ```bash

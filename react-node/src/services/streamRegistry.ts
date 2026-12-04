@@ -6,10 +6,11 @@ export type EndFn = () => void;
 
 export interface ActiveStreamEntry {
   sessionId: string;
-  messageId: string;
-  userMessageId?: string;
+  /** 会话内 assistant 消息序号 */
+  messageId: number;
+  userMessageId?: number;
   /** 本轮 user 之前的叶子，用于查库拼 history */
-  previousMessageId?: string | null;
+  previousMessageId?: number | null;
   userMessage: string;
   useMock: boolean;
   /** 本轮 Skill 规范（续写需保持一致） */
@@ -27,12 +28,12 @@ export interface ActiveStreamEntry {
   lastPersistAt: number;
 }
 
-/** 暂停后保留的半成品，供 continue 使用（不再存 history 数组） */
+/** 暂停后保留的半成品，供 continue 使用（每 session 至多一条） */
 export interface StoppedSnapshot {
   sessionId: string;
-  messageId: string;
-  userMessageId?: string;
-  previousMessageId?: string | null;
+  messageId: number;
+  userMessageId?: number;
+  previousMessageId?: number | null;
   userMessage: string;
   useMock: boolean;
   skillsPrompt?: string;
@@ -43,10 +44,7 @@ export interface StoppedSnapshot {
   stoppedAt: number;
 }
 
-function streamKey(sessionId: string, messageId: string): string {
-  return `${sessionId}::${messageId}`;
-}
-
+/** 每会话同时仅一条活跃流 */
 const activeStreams = new Map<string, ActiveStreamEntry>();
 const stoppedSnapshots = new Map<string, StoppedSnapshot>();
 
@@ -68,8 +66,7 @@ export function registerStream(
     blockIdMap?: Map<string, number>;
   },
 ): ActiveStreamEntry {
-  const key = streamKey(entry.sessionId, entry.messageId);
-  const existing = activeStreams.get(key);
+  const existing = activeStreams.get(entry.sessionId);
   if (existing) {
     existing.stopRequested = true;
     existing.upstreamAbort.abort();
@@ -85,53 +82,34 @@ export function registerStream(
     blockIdMap: entry.blockIdMap ?? new Map(),
     lastPersistAt: 0,
   };
-  activeStreams.set(key, full);
-  stoppedSnapshots.delete(key);
+  activeStreams.set(entry.sessionId, full);
+  stoppedSnapshots.delete(entry.sessionId);
   return full;
 }
 
 export function getActiveStream(
   sessionId: string,
-  messageId: string,
 ): ActiveStreamEntry | undefined {
-  return activeStreams.get(streamKey(sessionId, messageId));
+  return activeStreams.get(sessionId);
 }
 
-export function appendStreamText(
-  sessionId: string,
-  messageId: string,
-  text: string,
-): void {
-  const entry = activeStreams.get(streamKey(sessionId, messageId));
+export function appendStreamText(sessionId: string, text: string): void {
+  const entry = activeStreams.get(sessionId);
   if (!entry || !text) return;
   entry.accumulatedText += text;
 }
 
-export function bumpStreamEventCount(
-  sessionId: string,
-  messageId: string,
-): number {
-  const entry = activeStreams.get(streamKey(sessionId, messageId));
+export function bumpStreamEventCount(sessionId: string): number {
+  const entry = activeStreams.get(sessionId);
   if (!entry) return 0;
   entry.eventCount += 1;
   return entry.eventCount;
 }
 
-export function setStreamEventCount(
-  sessionId: string,
-  messageId: string,
-  count: number,
-): void {
-  const entry = activeStreams.get(streamKey(sessionId, messageId));
-  if (!entry) return;
-  entry.eventCount = count;
-}
-
 export function requestStop(
   sessionId: string,
-  messageId: string,
 ): { found: boolean; entry?: ActiveStreamEntry } {
-  const entry = activeStreams.get(streamKey(sessionId, messageId));
+  const entry = activeStreams.get(sessionId);
   if (!entry) return { found: false };
   entry.stopRequested = true;
   entry.upstreamAbort.abort();
@@ -153,41 +131,32 @@ export function saveStoppedSnapshot(entry: ActiveStreamEntry): StoppedSnapshot {
     thinkingStages: entry.thinkingStages.map((s) => ({ ...s })),
     stoppedAt: Date.now(),
   };
-  stoppedSnapshots.set(streamKey(entry.sessionId, entry.messageId), snap);
+  stoppedSnapshots.set(entry.sessionId, snap);
   return snap;
 }
 
 export function getStoppedSnapshot(
   sessionId: string,
-  messageId: string,
 ): StoppedSnapshot | undefined {
-  return stoppedSnapshots.get(streamKey(sessionId, messageId));
+  return stoppedSnapshots.get(sessionId);
 }
 
-export function clearStoppedSnapshot(
-  sessionId: string,
-  messageId: string,
-): void {
-  stoppedSnapshots.delete(streamKey(sessionId, messageId));
+export function clearStoppedSnapshot(sessionId: string): void {
+  stoppedSnapshots.delete(sessionId);
 }
 
 export function unregisterStream(
   sessionId: string,
-  messageId: string,
   opts?: { saveSnapshotIfStopped?: boolean },
 ): void {
-  const key = streamKey(sessionId, messageId);
-  const entry = activeStreams.get(key);
+  const entry = activeStreams.get(sessionId);
   if (!entry) return;
   if (opts?.saveSnapshotIfStopped && entry.stopRequested) {
     saveStoppedSnapshot(entry);
   }
-  activeStreams.delete(key);
+  activeStreams.delete(sessionId);
 }
 
-export function isStopRequested(
-  sessionId: string,
-  messageId: string,
-): boolean {
-  return Boolean(activeStreams.get(streamKey(sessionId, messageId))?.stopRequested);
+export function isStopRequested(sessionId: string): boolean {
+  return Boolean(activeStreams.get(sessionId)?.stopRequested);
 }

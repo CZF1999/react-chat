@@ -1,6 +1,6 @@
 /**
  * 会话消息仓储：按 parent_id 回溯拼多轮 history，以及 upsert 落库。
- * 无 MySQL 时读返回空、写 no-op（与可选持久化降级一致）。
+ * 消息 id 为会话内递增 INT；对外 API 常用字符串形式。
  */
 
 import db from '../db.js';
@@ -10,16 +10,18 @@ export const CHAT_HISTORY_LIMIT = 20;
 
 export type MessageRole = 'user' | 'assistant';
 
+export type MessageId = number;
+
 export interface StoredMessageRow {
-  id: string;
+  id: MessageId;
   sessionId: string;
   role: MessageRole;
   content: string;
   contentBlocks?: unknown;
   thinkingStages?: unknown;
   createdAt: number;
-  parentId?: string | null;
-  siblingGroupId?: string;
+  parentId?: MessageId | null;
+  siblingGroupId?: MessageId;
   versionIndex?: number;
 }
 
@@ -28,6 +30,25 @@ export interface DbMessageNode {
   role: MessageRole;
   content: string;
   parentId: string | null;
+}
+
+/** 将请求/前端传来的 id 规范为 number；非法则 null */
+export function toMessageId(
+  value: string | number | null | undefined,
+): MessageId | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  const s = String(value);
+  if (s.startsWith('temp_')) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return Math.trunc(n);
+}
+
+export function messageIdToString(id: MessageId): string {
+  return String(id);
 }
 
 /** 纯函数：从节点表沿 parent 回溯到根，再转为 DeepSeek history（不含空内容） */
@@ -77,16 +98,69 @@ function parseJson(val: unknown): unknown {
   }
 }
 
+/** 事务内分配一对 user/assistant 序号，并推进 next_message_seq */
+export async function allocateMessagePair(
+  sessionId: string,
+): Promise<{ userMessageId: MessageId; messageId: MessageId }> {
+  if (!db.pool) {
+    throw new Error('数据库不可用，无法分配 message id');
+  }
+  const conn = await db.pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.query(
+      'SELECT next_message_seq FROM sessions WHERE id = ? FOR UPDATE',
+      [sessionId],
+    );
+    const seq = (rows as any[])[0]?.next_message_seq;
+    if (seq == null) {
+      throw new Error('会话不存在，无法分配 message id');
+    }
+    const userMessageId = Number(seq);
+    const messageId = userMessageId + 1;
+    await conn.query(
+      'UPDATE sessions SET next_message_seq = ? WHERE id = ?',
+      [messageId + 1, sessionId],
+    );
+    await conn.commit();
+    return { userMessageId, messageId };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+/** 同 sibling_group 下下一 version_index */
+export async function nextUserVersionIndex(
+  sessionId: string,
+  siblingGroupId: MessageId,
+): Promise<number> {
+  if (!db.pool) return 0;
+  try {
+    const [rows] = await db.pool.query(
+      `SELECT COALESCE(MAX(version_index), -1) AS maxIdx
+       FROM messages
+       WHERE session_id = ? AND sibling_group_id = ? AND role = 'user'`,
+      [sessionId, siblingGroupId],
+    );
+    return Number((rows as any[])[0]?.maxIdx ?? -1) + 1;
+  } catch (err) {
+    console.error('[messageStore] nextUserVersionIndex 失败:', err);
+    return 0;
+  }
+}
+
 /** 从 DB 按叶子回溯拼 history */
 export async function buildHistoryFromLeaf(
   sessionId: string,
-  previousMessageId: string | null | undefined,
+  previousMessageId: MessageId | null | undefined,
   limit = CHAT_HISTORY_LIMIT,
 ): Promise<ChatHistoryMessage[]> {
-  if (!previousMessageId || !db.pool) return [];
+  if (previousMessageId == null || !db.pool) return [];
 
   try {
-    // 拉该会话全部分叉节点（规模与前端 BRANCH_LOAD 同量级）；无 leaf 则空
     const [rows] = await db.pool.query(
       `SELECT id, role, content, parent_id
        FROM messages WHERE session_id = ?`,
@@ -95,15 +169,21 @@ export async function buildHistoryFromLeaf(
 
     const byId = new Map<string, DbMessageNode>();
     for (const row of rows as any[]) {
-      byId.set(row.id, {
-        id: row.id,
+      const id = messageIdToString(Number(row.id));
+      byId.set(id, {
+        id,
         role: row.role,
         content: row.content || '',
-        parentId: row.parent_id ?? null,
+        parentId:
+          row.parent_id == null ? null : messageIdToString(Number(row.parent_id)),
       });
     }
 
-    return historyFromNodes(byId, previousMessageId, limit);
+    return historyFromNodes(
+      byId,
+      messageIdToString(previousMessageId),
+      limit,
+    );
   } catch (err) {
     console.error('[messageStore] buildHistoryFromLeaf 失败:', err);
     return [];
@@ -113,7 +193,7 @@ export async function buildHistoryFromLeaf(
 /** 读取单条消息（continue 时恢复半成品 blocks） */
 export async function getMessageById(
   sessionId: string,
-  messageId: string,
+  messageId: MessageId,
 ): Promise<StoredMessageRow | null> {
   if (!db.pool) return null;
   try {
@@ -126,15 +206,18 @@ export async function getMessageById(
     const row = (rows as any[])[0];
     if (!row) return null;
     return {
-      id: row.id,
+      id: Number(row.id),
       sessionId: row.session_id,
       role: row.role,
       content: row.content || '',
       contentBlocks: parseJson(row.content_blocks),
       thinkingStages: parseJson(row.thinking_stages),
       createdAt: row.created_at,
-      parentId: row.parent_id ?? null,
-      siblingGroupId: row.sibling_group_id ?? undefined,
+      parentId: row.parent_id == null ? null : Number(row.parent_id),
+      siblingGroupId:
+        row.sibling_group_id == null
+          ? undefined
+          : Number(row.sibling_group_id),
       versionIndex: row.version_index ?? 0,
     };
   } catch (err) {
@@ -178,7 +261,7 @@ export async function upsertMessage(row: StoredMessageRow): Promise<void> {
 
 export async function updateSessionLeaf(
   sessionId: string,
-  activeLeafId: string | null,
+  activeLeafId: MessageId | null,
 ): Promise<void> {
   if (!db.pool) return;
   try {

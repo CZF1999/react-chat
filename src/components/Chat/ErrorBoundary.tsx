@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { reportClientError } from '@/utils/reportClientError';
 
 interface Props {
   children: ReactNode;
@@ -20,7 +21,7 @@ export class MarkdownErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Markdown render error:', error, errorInfo);
+    reportClientError(error, { componentStack: errorInfo.componentStack });
   }
 
   render() {

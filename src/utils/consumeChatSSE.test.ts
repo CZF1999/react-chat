@@ -31,6 +31,43 @@ describe('resumeFrom slice 语义', () => {
   });
 });
 
+describe('consumeChatSSE meta', () => {
+  it('收到 meta 时回调正式 id 且不写入内容块', async () => {
+    const payload =
+      'data: {"type":"meta","data":{"userMessageId":1,"messageId":2,"parentMessageId":null}}\n\n' +
+      'data: {"type":"text","data":{"content":"hi"}}\n\n' +
+      'data: {"type":"done","data":null}\n\n';
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload));
+        controller.close();
+      },
+    });
+    const response = new Response(stream, {
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+    const contentBlocks: MessageContent[] = [];
+    const thinkingStages: never[] = [];
+    let meta: { userMessageId: number; messageId: number } | null = null;
+    const result = await consumeChatSSE({
+      response,
+      contentBlocks,
+      thinkingStages,
+      generateId: (p) => `${p}_1`,
+      onMeta: (data) => {
+        meta = data;
+      },
+    });
+    expect(meta).toEqual({
+      userMessageId: 1,
+      messageId: 2,
+      parentMessageId: null,
+    });
+    expect(contentBlocksToText(contentBlocks)).toContain('hi');
+    expect(result.receivedDone).toBe(true);
+  });
+});
+
 describe('consumeChatSSE incomplete', () => {
   it('收到 incomplete 时标记 incomplete 且不当作 abort', async () => {
     const payload =

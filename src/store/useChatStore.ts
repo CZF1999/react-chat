@@ -7,7 +7,6 @@ import type {
   TextContent,
 } from "@/types/chat";
 import {
-  API_BASE,
   fetchSessions,
   createSessionAPI,
   deleteSessionAPI,
@@ -17,6 +16,7 @@ import {
   updateActiveLeafAPI,
   stopStreamAPI,
 } from "@/api/chat";
+import { chatFetch } from "@/api/chatFetch";
 import { devtools } from "zustand/middleware";
 import {
   contentBlocksToPlainText,
@@ -62,6 +62,29 @@ function getStreamEpoch(sessionId: string): number {
 
 let idCounter = 0;
 const generateId = (prefix: string) => `${prefix}_${++idCounter}_${Date.now()}`;
+
+/** 将正式序号 id 转成可放入请求体的 number；temp / 非法则 undefined */
+function toOfficialId(id: string | null | undefined): number | undefined {
+  if (id == null || id === "" || id.startsWith("temp_")) return undefined;
+  const n = Number(id);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function remapMessageIds(
+  messages: ChatMessage[],
+  idMap: Map<string, string>,
+): ChatMessage[] {
+  const mapOne = (id: string | null | undefined) => {
+    if (id == null) return id;
+    return idMap.get(id) ?? id;
+  };
+  return messages.map((m) => ({
+    ...m,
+    id: mapOne(m.id)!,
+    parentId: mapOne(m.parentId ?? null) ?? null,
+    siblingGroupId: mapOne(m.siblingGroupId) ?? m.siblingGroupId,
+  }));
+}
 
 // ==================== Store 类型 ====================
 
@@ -328,13 +351,8 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
   deleteSession: async (id: string) => {
     // 尽量通知后端停流，再强制 abort 本地连接
-    const session = get().getSession(id);
-    const lastMsg = session?.messages[session.messages.length - 1];
-    const messageId =
-      session?.pausedAssistantId ||
-      (lastMsg?.role === "assistant" ? lastMsg.id : undefined);
-    if (messageId) {
-      stopStreamAPI(id, messageId).catch(() => {});
+    if (get().getSession(id)?.isStreaming) {
+      stopStreamAPI(id).catch(() => {});
     }
     const ctrl = abortControllers.get(id);
     if (ctrl) {
@@ -474,12 +492,13 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     if (!content.trim()) return;
 
     const epoch = bumpStreamEpoch(sessionId);
-    const localId = generateId("msg");
     const reuseUser = options?.reuseUser;
-    const userMessageId = reuseUser?.id ?? generateId("msg");
+    // 乐观占位；正式序号由服务端 SSE meta 下发后再 remap
+    let localId = generateId("temp_a");
+    let userMessageId = reuseUser?.id ?? generateId("temp_u");
 
     // 上一跳叶子：后端据此查库拼 history（勿再上传 20 条）
-    const previousMessageId = reuseUser
+    const parentMessageId = reuseUser
       ? (reuseUser.parentId ?? null)
       : (session.activeLeafId ?? null);
 
@@ -492,7 +511,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       role: "user",
       content,
       createdAt: Date.now(),
-      parentId: previousMessageId,
+      parentId: parentMessageId,
       siblingGroupId: userMessageId,
       versionIndex: 0,
     };
@@ -508,6 +527,9 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       siblingGroupId: localId,
       versionIndex: 0,
     };
+
+    const tempUserId = userMessageId;
+    const tempAssistantId = localId;
 
     set((state) => ({
       sessions: state.sessions.map((s) => {
@@ -590,21 +612,23 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
         ) || undefined;
 
       try {
-        const response = await fetch(`${API_BASE}/chat`, {
+        const officialSibling = toOfficialId(
+          reuseUser
+            ? reuseUser.siblingGroupId || reuseUser.id
+            : undefined,
+        );
+        const response = await chatFetch("/chat", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: content,
             sessionId,
-            previousMessageId,
+            parentMessageId: toOfficialId(parentMessageId) ?? null,
             resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
-            messageId: localId,
-            userMessageId,
             assistantPrefix: assistantPrefix || undefined,
             skillsPrompt,
-            userCreatedAt: userMsg.createdAt,
-            siblingGroupId: userMsg.siblingGroupId || userMessageId,
-            versionIndex: userMsg.versionIndex ?? 0,
+            ...(officialSibling != null
+              ? { siblingGroupId: officialSibling }
+              : {}),
           }),
           signal: controller.signal,
         });
@@ -624,6 +648,34 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
             streamEventCounts.set(sessionId, n);
           },
           onUpdate: throttledFlush,
+          onMeta: (meta) => {
+            const officialUser = String(meta.userMessageId);
+            const officialAssistant = String(meta.messageId);
+            const idMap = new Map<string, string>([
+              [tempUserId, officialUser],
+              [tempAssistantId, officialAssistant],
+            ]);
+            localId = officialAssistant;
+            userMessageId = officialUser;
+            set((state) => ({
+              sessions: state.sessions.map((s) => {
+                if (s.id !== sessionId) return s;
+                return {
+                  ...s,
+                  messages: remapMessageIds(s.messages, idMap),
+                  activeLeafId:
+                    idMap.get(s.activeLeafId || "") ?? s.activeLeafId,
+                  pausedAssistantId: s.pausedAssistantId
+                    ? (idMap.get(s.pausedAssistantId) ?? s.pausedAssistantId)
+                    : s.pausedAssistantId,
+                  pausedUserMessageId: s.pausedUserMessageId
+                    ? (idMap.get(s.pausedUserMessageId) ??
+                      s.pausedUserMessageId)
+                    : s.pausedUserMessageId,
+                };
+              }),
+            }));
+          },
         });
 
         sseEventCount = result.eventCount;
@@ -783,23 +835,21 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       }),
     }));
 
-    // 服务端优雅停流：不 abort 聊天 SSE
-    if (messageId) {
-      try {
-        const result = await stopStreamAPI(sessionId, messageId);
-        if (typeof result.eventCount === "number") {
-          resumeEventCounts.set(sessionId, result.eventCount);
-          set((state) => ({
-            sessions: state.sessions.map((s) =>
-              s.id === sessionId
-                ? { ...s, resumeEventCount: result.eventCount }
-                : s,
-            ),
-          }));
-        }
-      } catch (err) {
-        console.error("[store] stop_stream 失败:", err);
+    // 服务端优雅停流：不 abort 聊天 SSE（按 session）
+    try {
+      const result = await stopStreamAPI(sessionId);
+      if (typeof result.eventCount === "number") {
+        resumeEventCounts.set(sessionId, result.eventCount);
+        set((state) => ({
+          sessions: state.sessions.map((s) =>
+            s.id === sessionId
+              ? { ...s, resumeEventCount: result.eventCount }
+              : s,
+          ),
+        }));
       }
+    } catch (err) {
+      console.error("[store] stop_stream 失败:", err);
     }
     // 半成品由后端 stop_stream / 流收尾 upsert，前端不再全量覆盖落库
   },
@@ -845,9 +895,6 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
     const localId = assistantMsg.id;
     const path = getActivePath(fresh.messages, fresh.activeLeafId || localId);
-    const userMessageId =
-      fresh.pausedUserMessageId ||
-      getCurrentRoundUserMessage(path)?.id;
     const message =
       fresh.pausedMessage ||
       getCurrentRoundUserMessage(path)?.content;
@@ -936,27 +983,17 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
 
     const blockIdMap = rebuildBlockIdMap(contentBlocks);
     const assistantPrefix = contentBlocksToPlainText(contentBlocks);
-    // 本轮 user 的上一跳：后端查库拼 history（不含本轮 user）
-    const previousMessageId =
-      (userMessageId
-        ? fresh.messages.find((m) => m.id === userMessageId)?.parentId
-        : null) ?? null;
-
     const skillsPrompt =
       composeSkillPrompt(fresh.selectedSkillIds) || undefined;
 
     try {
-      // DeepSeek 风格：走 /continue，半成品优先服务端 snapshot；本地作 fallback
-      const response = await fetch(`${API_BASE}/chat/continue`, {
+      // 半成品优先服务端 snapshot；本地作 fallback（按 session 续写）
+      const response = await chatFetch("/chat/continue", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
-          messageId: localId,
           fallback_to_resume: true,
           message,
-          userMessageId,
-          previousMessageId,
           assistantPrefix: assistantPrefix || undefined,
           resumeFrom: resumeFrom > 0 ? resumeFrom : undefined,
           skillsPrompt,
@@ -1113,7 +1150,7 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
       siblingGroupId,
       "user",
     );
-    const user2Id = generateId("msg");
+    const user2Id = generateId("temp_u");
     const user2: ChatMessage = {
       id: user2Id,
       role: "user",

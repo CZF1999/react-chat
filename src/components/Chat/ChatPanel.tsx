@@ -36,7 +36,17 @@ const QUICK_ACTIONS: { label: string; prompt: string }[] = [
   },
 ];
 
-const ChatPanel: React.FC = () => {
+const MAX_INPUT_LENGTH = 8000;
+
+interface ChatPanelProps {
+  sendDisabled?: boolean;
+  rateLimitHint?: string;
+}
+
+const ChatPanel: React.FC<ChatPanelProps> = ({
+  sendDisabled = false,
+  rateLimitHint,
+}) => {
   const { activeSessionId, session } = useChatStore(
     useShallow((s) => ({
       activeSessionId: s.activeSessionId,
@@ -96,10 +106,24 @@ const ChatPanel: React.FC = () => {
   }, [activeSessionId, loadMoreMessages]);
 
   const handleSend = useCallback(() => {
-    if (!activeSessionId || !inputValue.trim() || isStreaming) return;
-    sendMessage(activeSessionId, inputValue);
+    if (
+      !activeSessionId ||
+      !inputValue.trim() ||
+      isStreaming ||
+      sendDisabled
+    ) {
+      return;
+    }
+    sendMessage(activeSessionId, inputValue.slice(0, MAX_INPUT_LENGTH));
     setDraftInput(activeSessionId, "");
-  }, [activeSessionId, inputValue, isStreaming, sendMessage, setDraftInput]);
+  }, [
+    activeSessionId,
+    inputValue,
+    isStreaming,
+    sendDisabled,
+    sendMessage,
+    setDraftInput,
+  ]);
 
   /** 快捷入口：填入预设 Prompt，方便学生/老师改完再发或直接发送 */
   const handleQuickAction = useCallback(
@@ -172,11 +196,20 @@ const ChatPanel: React.FC = () => {
   const handleInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       if (activeSessionId) {
-        setDraftInput(activeSessionId, e.target.value);
+        setDraftInput(
+          activeSessionId,
+          e.target.value.slice(0, MAX_INPUT_LENGTH),
+        );
       }
     },
     [activeSessionId, setDraftInput],
   );
+
+  const inputDisabled =
+    isStreaming ||
+    !!session?.isPaused ||
+    !!session?.streamFailed ||
+    sendDisabled;
 
   // 无活跃会话
   if (!activeSessionId) {
@@ -311,10 +344,12 @@ const ChatPanel: React.FC = () => {
           <input
             type="text"
             className="sbsjjc-chat__input"
-            placeholder="输入消息... 试试分析销售数据 (Enter 发送)"
-            disabled={
-              isStreaming || !!session?.isPaused || !!session?.streamFailed
+            placeholder={
+              rateLimitHint ||
+              "输入消息... 试试分析销售数据 (Enter 发送)"
             }
+            maxLength={MAX_INPUT_LENGTH}
+            disabled={inputDisabled}
             autoComplete="off"
             value={inputValue}
             onChange={handleInputChange}
@@ -324,6 +359,7 @@ const ChatPanel: React.FC = () => {
               type="button"
               className="sbsjjc-chat__send-btn"
               onClick={handleResume}
+              disabled={sendDisabled}
             >
               {session?.streamFailed ? "重试本轮" : "继续生成"}
             </button>
@@ -348,11 +384,17 @@ const ChatPanel: React.FC = () => {
             <button
               type="submit"
               className="sbsjjc-chat__send-btn"
+              disabled={sendDisabled || !inputValue.trim()}
             >
               发送
             </button>
           )}
         </div>
+        {inputValue.length > MAX_INPUT_LENGTH * 0.9 && (
+          <div className="sbsjjc-chat__input-count">
+            {inputValue.length}/{MAX_INPUT_LENGTH}
+          </div>
+        )}
       </form>
     </div>
   );

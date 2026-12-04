@@ -5,6 +5,7 @@ import type {
   TableContent,
   ChartContent,
   SSEDataChunkData,
+  SSEMetaData,
 } from '@/types/chat';
 
 export type GenerateId = (prefix: string) => string;
@@ -23,6 +24,8 @@ export interface ConsumeChatSSEParams {
   initialEventCount?: number;
   /** 有内容更新时回调（由外部做节流 flush） */
   onUpdate?: () => void;
+  /** 服务端首包 meta：正式 message id */
+  onMeta?: (data: SSEMetaData) => void;
 }
 
 export interface ConsumeChatSSEResult {
@@ -41,7 +44,9 @@ function handleDataChunk(
   contentBlocks: MessageContent[],
   blockIdMap: Map<string, number>,
 ): void {
-  console.log('handleDataChunk', chunk);
+  if (import.meta.env.DEV) {
+    console.log('handleDataChunk', chunk);
+  }
   if (chunk.chunkType === 'table') {
     if (chunk.index === 0) {
       const idx = contentBlocks.length;
@@ -185,6 +190,10 @@ function applyEvent(
       handleDataChunk(event.data as SSEDataChunkData, contentBlocks, blockIdMap);
       return true;
     }
+    case 'meta': {
+      // 由外层 onMeta 处理，不计入内容更新 / eventCount
+      return false;
+    }
     case 'incomplete': {
       // 由外层标记 incomplete，不计入内容更新
       return false;
@@ -212,6 +221,7 @@ export async function consumeChatSSE(
     generateId,
     onEventConsumed,
     onUpdate,
+    onMeta,
     initialEventCount = 0,
   } = params;
 
@@ -242,6 +252,10 @@ export async function consumeChatSSE(
   };
 
   const handleParsedEvent = (event: { type: string; data: any }): boolean => {
+    if (event.type === 'meta') {
+      onMeta?.(event.data as SSEMetaData);
+      return false;
+    }
     if (event.type === 'incomplete') {
       incomplete = true;
       return false;
@@ -291,6 +305,10 @@ export async function consumeChatSSE(
         const payload = line.slice(6);
         try {
           const event = JSON.parse(payload) as { type: string; data: any };
+          if (event.type === 'meta') {
+            onMeta?.(event.data as SSEMetaData);
+            continue;
+          }
           if (event.type === 'incomplete') {
             incomplete = true;
             continue;
