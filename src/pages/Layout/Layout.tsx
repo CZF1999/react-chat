@@ -32,14 +32,24 @@ const Layout = () => {
   console.log(asyncRouter);
   const menuItems = useMemo(() => {
     const items = getMenuItems(asyncRouter) ?? [];
-    const hasChat = items.some(
-      (item) =>
-        item?.key === "sbsjjc" ||
-        (Array.isArray(item?.children) &&
-          item.children.some((child: { key?: string }) => child?.key === "sbsjjc"))
-    );
-    if (!hasChat) {
+    const hasKey = (key: string) =>
+      items.some((item) => {
+        if (!item || typeof item !== "object") return false;
+        if ("key" in item && item.key === key) return true;
+        const children =
+          "children" in item
+            ? (item.children as { key?: string }[] | undefined)
+            : undefined;
+        return (
+          Array.isArray(children) &&
+          children.some((child) => child?.key === key)
+        );
+      });
+    if (!hasKey("sbsjjc")) {
       items.push({ key: "sbsjjc", label: "AI 对话" });
+    }
+    if (!hasKey("jzzm")) {
+      items.push({ key: "jzzm", label: "面试基础 Q1-Q12" });
     }
     return items;
   }, [asyncRouter]);

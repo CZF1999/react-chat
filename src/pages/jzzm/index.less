@@ -1,0 +1,136 @@
+.jzzm-page {
+  --jzzm-space: 16px;
+  --jzzm-radius: 8px;
+  --jzzm-border: #e8e8e8;
+  --jzzm-muted: #666;
+  --jzzm-accent: #1677ff;
+  --jzzm-warn-bg: #fff7e6;
+  --jzzm-ok-bg: #f6ffed;
+  --jzzm-code-bg: #f5f5f5;
+
+  max-width: 960px;
+}
+
+.jzzm-block + .jzzm-block {
+  margin-top: 40px;
+  padding-top: 24px;
+  border-top: 1px solid var(--jzzm-border);
+}
+
+.jzzm-page__title {
+  margin: 0 0 4px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.jzzm-page__desc {
+  margin: 0 0 var(--jzzm-space);
+  color: var(--jzzm-muted);
+  font-size: 13px;
+}
+
+.jzzm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.jzzm-section__point {
+  margin: 0;
+  padding: 10px 12px;
+  background: #fafafa;
+  border-left: 3px solid var(--jzzm-accent);
+  border-radius: 0 var(--jzzm-radius) var(--jzzm-radius) 0;
+  line-height: 1.6;
+}
+
+.jzzm-section__oral {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--jzzm-muted);
+  background: var(--jzzm-code-bg);
+  border-radius: var(--jzzm-radius);
+}
+
+.jzzm-demo {
+  padding: 12px;
+  border: 1px solid var(--jzzm-border);
+  border-radius: var(--jzzm-radius);
+  background: #fff;
+}
+
+.jzzm-demo__label {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--jzzm-muted);
+}
+
+.jzzm-demo__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.jzzm-demo__col {
+  flex: 1;
+  min-width: 220px;
+}
+
+.jzzm-code {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--jzzm-code-bg);
+  border-radius: var(--jzzm-radius);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.jzzm-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.jzzm-pill--ok {
+  background: var(--jzzm-ok-bg);
+}
+
+.jzzm-pill--warn {
+  background: var(--jzzm-warn-bg);
+}
+
+.jzzm-pill--hot {
+  outline: 2px solid var(--jzzm-accent);
+  background: #e6f4ff;
+}
+
+.jzzm-token-card {
+  padding: var(--jzzm-space);
+  border-radius: var(--jzzm-radius);
+  background: linear-gradient(135deg, #f0f5ff, #fff);
+  border: 1px solid var(--jzzm-border);
+}
+
+.jzzm-token-card__title {
+  margin: 0 0 8px;
+  color: var(--jzzm-accent);
+  font-weight: 600;
+}
+
+.jzzm-list-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.jzzm-list-item input {
+  flex: 1;
+}

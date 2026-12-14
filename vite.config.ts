@@ -23,9 +23,16 @@ export default defineConfig({
   },
   server: {
     proxy: {
+      // 现有 AI 对话（Express / react-node）
       '/api': {
         target: 'http://localhost:3001',
         changeOrigin: true,
+      },
+      // RAG 案例（Python FastAPI / rag-backend），与 /api 隔离
+      '/rag-api': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+        rewrite: (urlPath) => urlPath.replace(/^\/rag-api/, '/api'),
       },
       '/jat-case': {
         target: 'http://192.168.1.38:9012/jat-cms/',

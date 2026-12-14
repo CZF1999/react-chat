@@ -3,6 +3,7 @@
 独立实现的产品内 AI 问答：前端多会话 + SSE 流式输出，后端 DeepSeek / mock 双模式。支持思考过程、Markdown（含 LaTeX / 代码高亮）、表格、ECharts、Mermaid 流程图，以及暂停续传。
 
 > 入口路径：`/sbsjjc?token=dev`  
+> RAG 案例：`/rag?token=dev`（独立 FastAPI，见 [docs/rag/README.md](./docs/rag/README.md)）  
 > 仓库（示例）：https://github.com/CZF1999/react-chat
 
 ---
@@ -87,6 +88,8 @@ pnpm dev
 | [AI对话功能-代码详解.md](./AI对话功能-代码详解.md) | 按功能点跟代码 |
 | [岗位匹配度评估-AI问答.md](./岗位匹配度评估-AI问答.md) | 与 JD 红框对照 |
 | [RENDER-部署清单.md](./RENDER-部署清单.md) | GitHub Pages + Render 上线 |
+| [docs/rag/README.md](./docs/rag/README.md) | RAG 案例分区说明与启动 |
+| [docs/rag/architecture.md](./docs/rag/architecture.md) | RAG 入库 / 检索数据流 |
 
 ---
 
@@ -110,3 +113,4 @@ Render 免费实例首次访问可能有约 30s 冷启动，属正常现象。
 - API Key **只放服务端**，不要写入前端仓库
 - MySQL 可选：连不上时自动降级为无持久化，仍可完整体验流式对话
 - 本仓库还包含 CMS 学习案例等其他页面；AI 对话以 `/sbsjjc` 为准
+- RAG 知识库问答以 `/rag` 为准，代码集中在 `src/features/rag` + `rag-backend`，与 `react-node` 互不混用

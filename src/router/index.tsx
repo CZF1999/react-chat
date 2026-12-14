@@ -146,6 +146,8 @@ const DynamicRoutes = () => {
 // ================= 3. 静态路由配置 =================
 const Layout = lazy(() => import("../pages/Layout/Layout"));
 const SbsjjcPage = lazy(() => import("../pages/sbsjjc/index"));
+const RagPage = lazy(() => import("../pages/rag/index"));
+const JzzmPage = lazy(() => import("../pages/jzzm/index"));
 const routerBasename =
   import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
 
@@ -169,6 +171,24 @@ const router = createBrowserRouter(
               element: (
                 <Suspense fallback={<div>Loading AI 对话...</div>}>
                   <SbsjjcPage />
+                </Suspense>
+              ),
+            },
+            // 面试基础 Q1–Q12 教学页：本地可直接打开
+            {
+              path: "jzzm",
+              element: (
+                <Suspense fallback={<div>Loading 面试基础...</div>}>
+                  <JzzmPage />
+                </Suspense>
+              ),
+            },
+            // RAG 学习案例：与 sbsjjc 并列，逻辑在 features/rag，后端走 /rag-api
+            {
+              path: "rag/*",
+              element: (
+                <Suspense fallback={<div>Loading RAG...</div>}>
+                  <RagPage />
                 </Suspense>
               ),
             },
