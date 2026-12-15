@@ -10,7 +10,7 @@ function EarlyReturnDemo({ count }: { count: number }) {
 
 const Q07: React.FC = () => {
   const [count, setCount] = useState(0);
-
+  const [name, setName] = useState('1');
   return (
     <div className="jzzm-section">
       <p className="jzzm-section__point">
@@ -33,7 +33,7 @@ const Q07: React.FC = () => {
               <span className="jzzm-pill jzzm-pill--warn">坑：count && …</span>
             </div>
             <div>
-              {count && <Tag color="red">有内容</Tag>}
+              {count && name && <Tag color="red">有内容</Tag>}
               {/* count===0 时页面上会出现数字 0 */}
             </div>
           </div>
@@ -41,12 +41,12 @@ const Q07: React.FC = () => {
             <div className="jzzm-demo__label">
               <span className="jzzm-pill jzzm-pill--ok">安全：count &gt; 0 && …</span>
             </div>
-            <div>{count > 0 && <Tag color="blue">有内容</Tag>}</div>
+            <div>{count > 0 && name && <Tag color="blue">有内容</Tag>}</div>
           </div>
           <div className="jzzm-demo__col">
             <div className="jzzm-demo__label">三元</div>
             <div>
-              {count > 0 ? (
+              {count > 0 && name ? (
                 <Tag color="purple">有内容</Tag>
               ) : (
                 <Tag>空态</Tag>

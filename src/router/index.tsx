@@ -148,6 +148,8 @@ const Layout = lazy(() => import("../pages/Layout/Layout"));
 const SbsjjcPage = lazy(() => import("../pages/sbsjjc/index"));
 const RagPage = lazy(() => import("../pages/rag/index"));
 const JzzmPage = lazy(() => import("../pages/jzzm/index"));
+const JzzmReviewPage = lazy(() => import("../pages/jzzm-review/index"));
+const JzzmPracticePage = lazy(() => import("../pages/jzzm-practice/index"));
 const routerBasename =
   import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
 
@@ -180,6 +182,24 @@ const router = createBrowserRouter(
               element: (
                 <Suspense fallback={<div>Loading 面试基础...</div>}>
                   <JzzmPage />
+                </Suspense>
+              ),
+            },
+            // Q1–Q24 串联复习：中后台订单列表
+            {
+              path: "jzzm-review",
+              element: (
+                <Suspense fallback={<div>Loading Q串联复习...</div>}>
+                  <JzzmReviewPage />
+                </Suspense>
+              ),
+            },
+            // Q1–Q24 串联练习：仅需求+样式，自行实现
+            {
+              path: "jzzm-practice",
+              element: (
+                <Suspense fallback={<div>Loading Q串联练习...</div>}>
+                  <JzzmPracticePage />
                 </Suspense>
               ),
             },

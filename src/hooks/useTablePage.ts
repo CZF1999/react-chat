@@ -10,13 +10,14 @@ interface UseTablePageOptions<T, S> {
 }
 
 export const useTablePage = <T, S>({
-    fetchApi
+    fetchApi,
+    defaultPageSize = 50,
 }: UseTablePageOptions<T, S>) => {
     const [loading, setLoading] = useState(false);
     const [dataSource, setDataSource] = useState<T[]>([]);
     const [pagination, setPagination] = useState<TablePaginationConfig>({
         current: 1,
-        pageSize: 50,
+        pageSize: defaultPageSize,
         total: 0,
     });
     // 👇 使用 ref 缓存搜索条件，避免翻页时丢失，同时避免闭包陷阱
@@ -25,6 +26,7 @@ export const useTablePage = <T, S>({
     // 👇 核心请求方法：直接接收分页参数，不依赖异步的 state
     const request = useCallback(async (pageNum: number, pageSize: number, params: S) => {
         setLoading(true);
+        let aborted = false;
         try {
             const res = await fetchApi({
                 ...params,
@@ -39,9 +41,16 @@ export const useTablePage = <T, S>({
                 total: res.total || 0
             }));
         } catch (error) {
-            console.error('获取数据失败:', error);
+            // 被新请求/卸载 abort 时不覆盖 loading，避免竞态闪断
+            if (error instanceof DOMException && error.name === "AbortError") {
+                aborted = true;
+            } else {
+                console.error('获取数据失败:', error);
+            }
         } finally {
-            setLoading(false);
+            if (!aborted) {
+                setLoading(false);
+            }
         }
     }, [fetchApi]);
     // 搜索/初始化时调用（默认重置到第一页）

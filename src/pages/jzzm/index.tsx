@@ -25,6 +25,18 @@ import Q21 from "./sections/Q21";
 import Q22 from "./sections/Q22";
 import Q23 from "./sections/Q23";
 import Q24 from "./sections/Q24";
+import Q25 from "./sections/Q25";
+import Q26 from "./sections/Q26";
+import Q27 from "./sections/Q27";
+import Q28 from "./sections/Q28";
+import Q29 from "./sections/Q29";
+import Q30 from "./sections/Q30";
+import Q31 from "./sections/Q31";
+import Q32 from "./sections/Q32";
+import Q33 from "./sections/Q33";
+import Q34 from "./sections/Q34";
+import Q35 from "./sections/Q35";
+import Q36 from "./sections/Q36";
 
 const tabItemsL1 = [
   { key: "q1", label: "Q1 组件/元素", children: <Q01 /> },
@@ -54,6 +66,21 @@ const tabItemsL2 = [
   { key: "q22", label: "Q22 闭包", children: <Q22 /> },
   { key: "q23", label: "Q23 debounce", children: <Q23 /> },
   { key: "q24", label: "Q24 React.memo", children: <Q24 /> },
+];
+
+const tabItemsL3 = [
+  { key: "q25", label: "Q25 分层", children: <Q25 /> },
+  { key: "q26", label: "Q26 懒加载", children: <Q26 /> },
+  { key: "q27", label: "Q27 动态路由", children: <Q27 /> },
+  { key: "q28", label: "Q28 鉴权", children: <Q28 /> },
+  { key: "q29", label: "Q29 列表套路", children: <Q29 /> },
+  { key: "q30", label: "Q30 useTablePage", children: <Q30 /> },
+  { key: "q31", label: "Q31 状态选型", children: <Q31 /> },
+  { key: "q32", label: "Q32 双store", children: <Q32 /> },
+  { key: "q33", label: "Q33 antd封装", children: <Q33 /> },
+  { key: "q34", label: "Q34 交互反馈", children: <Q34 /> },
+  { key: "q35", label: "Q35 工程化", children: <Q35 /> },
+  { key: "q36", label: "Q36 可维护", children: <Q36 /> },
 ];
 
 const JzzmPage: React.FC = () => {
@@ -86,6 +113,22 @@ const JzzmPage: React.FC = () => {
         <Tabs
           defaultActiveKey="q13"
           items={tabItemsL2}
+          tabPosition="top"
+          destroyInactiveTabPane={false}
+        />
+      </section>
+
+      <section className="jzzm-block">
+        <h1 className="jzzm-page__title">
+          L3 中后台工程化 Q25–Q36 <Tag color="blue">必会</Tag>
+        </h1>
+        <p className="jzzm-page__desc">
+          分层、路由懒加载、动态菜单、鉴权、列表页与 useTablePage、状态选型、antd
+          封装、交互反馈与工程化。对齐 JD 核心。
+        </p>
+        <Tabs
+          defaultActiveKey="q25"
+          items={tabItemsL3}
           tabPosition="top"
           destroyInactiveTabPane={false}
         />

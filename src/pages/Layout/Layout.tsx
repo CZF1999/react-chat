@@ -1,12 +1,15 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { MenuProps } from "antd";
-import { Menu } from "antd";
+import { Layout, Menu } from "antd";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import useAsyncRouterStore from "@/store/useAsyncRouterStore";
 
-const Layout = () => {
+const { Sider, Content } = Layout;
+
+const AppLayout = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const [collapsed, setCollapsed] = useState(true);
   // 从 store 中获取动态路由数据
   const { asyncRouter } = useAsyncRouterStore();
 
@@ -49,7 +52,13 @@ const Layout = () => {
       items.push({ key: "sbsjjc", label: "AI 对话" });
     }
     if (!hasKey("jzzm")) {
-      items.push({ key: "jzzm", label: "面试基础 Q1-Q12" });
+      items.push({ key: "jzzm", label: "面试题 Q1–Q36" });
+    }
+    if (!hasKey("jzzm-review")) {
+      items.push({ key: "jzzm-review", label: "Q串联复习" });
+    }
+    if (!hasKey("jzzm-practice")) {
+      items.push({ key: "jzzm-practice", label: "Q串联练习" });
     }
     return items;
   }, [asyncRouter]);
@@ -66,20 +75,30 @@ const Layout = () => {
   };
 
   return (
-    <div style={{ display: "flex", height: "100vh" }}>
-      <Menu
-        mode="inline"
-        selectedKeys={selectedKeys}
-        onClick={onClick}
-        style={{ width: 256 }}
-        items={menuItems}
-      />
-      <div style={{ flex: 1, padding: 24, overflow: "auto" }}>
-        {/* ⚠️ 必须保留 Outlet，用于渲染 DynamicRoutes 中的子页面 */}
-        <Outlet />
-      </div>
-    </div>
+    <Layout style={{ height: "100vh" }}>
+      <Sider
+        theme="light"
+        collapsible
+        collapsed={collapsed}
+        onCollapse={setCollapsed}
+        width={256}
+      >
+        <Menu
+          mode="inline"
+          inlineCollapsed={collapsed}
+          selectedKeys={selectedKeys}
+          onClick={onClick}
+          items={menuItems}
+        />
+      </Sider>
+      <Layout>
+        <Content style={{ padding: 24, overflow: "auto" }}>
+          {/* ⚠️ 必须保留 Outlet，用于渲染 DynamicRoutes 中的子页面 */}
+          <Outlet />
+        </Content>
+      </Layout>
+    </Layout>
   );
 };
 
-export default Layout;
+export default AppLayout;
