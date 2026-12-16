@@ -15,6 +15,8 @@ import { CanvasRenderer } from 'echarts/renderers';
 import type { ChartContent } from '@/types/chat';
 
 // 按需注册 ECharts 组件
+/** @interview Q41 | 图表隔离 + 按需注册模块减首包 · react-interview-prep.md */
+/** @interview Q52 | 可视化：按需注册、骨架态、数据到齐再渲 · react-interview-prep.md */
 echarts.use([
   BarChart,
   LineChart,

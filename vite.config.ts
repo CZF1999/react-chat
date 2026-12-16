@@ -4,6 +4,8 @@ import react from '@vitejs/plugin-react'
 import path from 'path'
 
 // https://vite.dev/config/
+/** @interview Q2 | JSX 经 @vitejs/plugin-react 转成 jsx()/createElement · react-interview-prep.md */
+/** @interview Q35 | Vite 工程化：别名 @、Vitest、构建 outDir · react-interview-prep.md */
 export default defineConfig({
   // 本地开发用 `/`；生产构建（含 GitHub Pages）用 `/react-chat/`
   base: process.env.VITE_BASE_PATH || (process.env.NODE_ENV === 'production' ? '/react-chat/' : '/'),

@@ -24,6 +24,7 @@ async function getMermaid() {
 /**
  * 渲染 ```mermaid 围栏：流式期间只展示源码，结束后懒加载 mermaid 画 SVG；失败回退源码。
  */
+/** @interview Q41 | Mermaid 隔离渲染：懒加载 + 失败回退源码 · react-interview-prep.md */
 export const MermaidBlock: React.FC<MermaidBlockProps> = ({
   code,
   isStreaming = false,

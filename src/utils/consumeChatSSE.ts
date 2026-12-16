@@ -8,6 +8,8 @@ import type {
   SSEMetaData,
 } from '@/types/chat';
 
+/** @interview Q45 | ReadableStream 解析：增量块 / done / 中断语义 · react-interview-prep.md */
+/** @interview Q50 | AI 协作可讲：SSE 解析单测、贴最小复现再改 · react-interview-prep.md */
 export type GenerateId = (prefix: string) => string;
 
 export interface ConsumeChatSSEParams {

@@ -14,7 +14,10 @@ import LayoutLoading from "@/components/layoutLoading";
 // ================= 1. 路由守卫组件 =================
 
 // 支持多层目录匹配
+/** @interview Q26 | import.meta.glob + lazy 按需分包，减首包 · react-interview-prep.md */
 const pageModules = import.meta.glob("../pages/**/index.tsx");
+/** @interview Q13 | Hooks 全部放顶部，鉴权 return 放后面 · react-interview-prep.md */
+/** @interview Q28 | 路由门禁看 token；URL token 落地后 replace 清 query · react-interview-prep.md */
 const RequireAuth = () => {
   // 1. 将所有 Hooks 移到组件顶部，严格遵守 React Hooks 规则
   const [searchParams, setSearchParams] = useSearchParams();
@@ -26,6 +29,8 @@ const RequireAuth = () => {
   const isAuthenticated = !!(urlToken || localToken);
 
   // 3. 将 URL 中的 token 持久化到 localStorage，并清理 URL
+  /** @interview Q15 | 鉴权副作用用 useEffect（绘后异步）· react-interview-prep.md */
+  /** @interview Q16 | effect 依赖 token/登录态；漏依赖会偶发错数据 · react-interview-prep.md */
   useEffect(() => {
     if (urlToken) {
       localStorage.setItem("token", urlToken);
@@ -43,6 +48,7 @@ const RequireAuth = () => {
   }, [isAuthenticated, asyncRouter.length, getAsyncRouter]);
 
   // 5. 鉴权拦截（必须在所有 Hooks 之后）
+  /** @interview Q7 | 条件渲染：未登录提前 Navigate；复杂分支优先 early return · react-interview-prep.md */
   if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
@@ -55,6 +61,7 @@ const DynamicRoutes = () => {
   const { asyncRouter } = useAsyncRouterStore();
 
   // 👇 2. 封装一个获取组件的方法，统一处理 glob 匹配
+  /** @interview Q27 | 菜单 path → 白名单 glob 映射；禁止任意路径执行；未匹配占位 · react-interview-prep.md */
   const getComponent = (path: string) => {
     // 拼接出 glob 扫描时的相对路径格式
     const modulePath = `../pages/${path}/index.tsx`;
@@ -149,7 +156,6 @@ const SbsjjcPage = lazy(() => import("../pages/sbsjjc/index"));
 const RagPage = lazy(() => import("../pages/rag/index"));
 const JzzmPage = lazy(() => import("../pages/jzzm/index"));
 const JzzmReviewPage = lazy(() => import("../pages/jzzm-review/index"));
-const JzzmPracticePage = lazy(() => import("../pages/jzzm-practice/index"));
 const routerBasename =
   import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
 
@@ -191,15 +197,6 @@ const router = createBrowserRouter(
               element: (
                 <Suspense fallback={<div>Loading Q串联复习...</div>}>
                   <JzzmReviewPage />
-                </Suspense>
-              ),
-            },
-            // Q1–Q24 串联练习：仅需求+样式，自行实现
-            {
-              path: "jzzm-practice",
-              element: (
-                <Suspense fallback={<div>Loading Q串联练习...</div>}>
-                  <JzzmPracticePage />
                 </Suspense>
               ),
             },

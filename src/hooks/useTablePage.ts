@@ -9,6 +9,13 @@ interface UseTablePageOptions<T, S> {
     defaultPageSize?: number;
 }
 
+/** @interview Q12 | 泛型 useTablePage<T,S>：列表类型 + 搜索参数类型 · react-interview-prep.md */
+/** @interview Q14 | loading/dataSource 多次 set；React 18 事件里自动批处理 · react-interview-prep.md */
+/** @interview Q18 | searchParamsRef：不触发渲染的可变缓存 · react-interview-prep.md */
+/** @interview Q22 | 闭包陷阱：翻页读 ref 最新搜索条件，避免脏读 · react-interview-prep.md */
+/** @interview Q29 | 列表套路：搜索/分页/loading；翻页保留条件 · react-interview-prep.md */
+/** @interview Q30 | 统一 loading/dataSource/pagination；request 不依赖未更新 state · react-interview-prep.md */
+/** @interview Q50 | AI 协作可讲：补 hook 单测、小步对照现有 pattern · react-interview-prep.md */
 export const useTablePage = <T, S>({
     fetchApi,
     defaultPageSize = 50,

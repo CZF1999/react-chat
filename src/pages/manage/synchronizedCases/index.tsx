@@ -27,6 +27,7 @@ interface Props {
   children: React.ReactNode;
 }
 // 组件：使用 useCallback，并用 React.memo 包裹子组件
+/** @interview Q24 | synchronizedCases：memo + 稳定回调演示 · react-interview-prep.md */
 const Button = React.memo(function Button({ onClick, children }: Props) {
   console.log("Button render");
   return <button onClick={onClick}>{children}</button>;

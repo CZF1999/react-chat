@@ -57,4 +57,5 @@ const BaseTable = (props: BaseTableProps) => {
   );
 };
 
+/** @interview Q24 | 管理页表格 memo：父更新频繁时隔离重渲 · react-interview-prep.md */
 export default React.memo(BaseTable);

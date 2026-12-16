@@ -1,6 +1,9 @@
 import { Button, Popconfirm } from "antd";
 import type { ButtonProps, PopconfirmProps } from "antd";
 import React from "react";
+/** @interview Q33 | antd 二次封装：确认弹窗 + ...rest 透传 · react-interview-prep.md */
+/** @interview Q34 | 交互反馈：删除二次确认，防误操作 · react-interview-prep.md */
+/** @interview Q49 | 不合理需求旁证：删无确认 → 用确认缩短误删成本 · react-interview-prep.md */
 export interface JatButtonProps extends ButtonProps {
   /** 是否为删除操作，为 true 时自动启用二次确认 */
   isDelete?: boolean;

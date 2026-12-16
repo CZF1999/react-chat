@@ -2,6 +2,8 @@ import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { useTablePage } from './useTablePage';
 
+/** @interview Q50 | AI 协作可讲：补 hook 单测、小步对照现有 pattern · react-interview-prep.md */
+/** @interview Q51 | MCP/工具：让 AI「看到」真实仓库测例再改 · react-interview-prep.md */
 describe('useTablePage', () => {
   it('应该具有正确的初始状态', () => {
     const mockFetchApi = vi.fn();

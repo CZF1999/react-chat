@@ -28,6 +28,8 @@ interface MarkdownRendererProps {
   isStreaming?: boolean;
 }
 
+/** @interview Q24 | Markdown 重渲染贵 → memo · react-interview-prep.md */
+/** @interview Q41 | 第三方渲染隔离 + sanitize 流式未完成内容 · react-interview-prep.md */
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
   ({ content, isStreaming }) => {
     const sanitizedContent = useMemo(

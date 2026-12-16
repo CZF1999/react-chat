@@ -10,6 +10,8 @@ interface State {
   hasError: boolean;
 }
 
+/** @interview Q8 | 局部 class 边界，避免一块 Markdown 炸全站 · react-interview-prep.md */
+/** @interview Q40 | 子树渲染错误 → fallback；异步/事件捕不到 · react-interview-prep.md */
 export class MarkdownErrorBoundary extends Component<Props, State> {
   constructor(props: Props) {
     super(props);

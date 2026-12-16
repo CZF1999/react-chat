@@ -40,6 +40,11 @@ const BRANCH_LOAD_PAGE_SIZE = 5000;
 
 // ==================== 模块级闭包（不可序列化） ====================
 
+/** @interview Q3 | 会话列表等客户端 state 在此 store，非 props · react-interview-prep.md */
+/** @interview Q9 | 流式若每 token 整树硬刷会卡 → 节流 + 虚拟列表 · react-interview-prep.md */
+/** @interview Q31 | 高频局部更新用 Zustand；对比 Context/RTK · react-interview-prep.md */
+/** @interview Q32 | 与 RTK 并存：聊天走轻量 Zustand · react-interview-prep.md */
+/** @interview Q44 | 多会话 AbortController Map，取消上一次防竞态 · react-interview-prep.md */
 /** 每个会话独立的 AbortController，支持多 SSE 连接并发 */
 const abortControllers = new Map<string, AbortController>();
 
@@ -566,6 +571,10 @@ export const useChatStore = create<ChatStoreState>()(devtools((set, get) => ({
     let sseEventCount = 0;
     const FLUSH_INTERVAL_MS = 33;
 
+    /** @interview Q37 | 流式卡顿排查入口：先看无意义重渲与 flush 频率 · react-interview-prep.md */
+    /** @interview Q39 | SSE 合并更新：throttledFlush / 间隔刷 store · react-interview-prep.md */
+    /** @interview Q43 | 除 memo 外：选择器精细订阅 + 节流 + 虚拟列表 · react-interview-prep.md */
+    /** @interview Q45 | 链路：sendMessage → chatFetch → consumeChatSSE → throttledFlush · react-interview-prep.md */
     const throttledFlush = () => {
       // 用户已 pause：不再把 isStreaming 刷回 true
       if (get().getSession(sessionId)?.isPaused) return;

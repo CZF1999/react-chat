@@ -6,11 +6,13 @@ import useAsyncRouterStore from "@/store/useAsyncRouterStore";
 
 const { Sider, Content } = Layout;
 
+/** @interview Q1 | 函数组件：描述 UI「怎么画」；JSX 返回的是元素 · react-interview-prep.md */
 const AppLayout = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(true);
   // 从 store 中获取动态路由数据
+  /** @interview Q27 | 后端菜单树 → 侧边栏 items；与 DynamicRoutes 同源 · react-interview-prep.md */
   const { asyncRouter } = useAsyncRouterStore();
 
   // 将后端返回的树形结构转换为 Ant Design Menu 所需的格式
@@ -55,10 +57,7 @@ const AppLayout = () => {
       items.push({ key: "jzzm", label: "面试题 Q1–Q36" });
     }
     if (!hasKey("jzzm-review")) {
-      items.push({ key: "jzzm-review", label: "Q串联复习" });
-    }
-    if (!hasKey("jzzm-practice")) {
-      items.push({ key: "jzzm-practice", label: "Q串联练习" });
+      items.push({ key: "jzzm-review", label: "Q1–Q36 串联复习" });
     }
     return items;
   }, [asyncRouter]);

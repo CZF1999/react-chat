@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import useTimer from "./useTimer";
 import { useDebounce } from "@/hooks/useDebounce";
+/** @interview Q23 | 搜索框接 useDebounce；停输后再请求 · react-interview-prep.md */
 function companyajtj() {
   useEffect(() => {
     console.log("companyajtj");

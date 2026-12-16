@@ -22,7 +22,7 @@ export const KnowledgePanel: React.FC<Props> = ({
 
   return (
     <Drawer
-      title="Q1–Q24 口述要点"
+      title="Q1–Q36 口述要点"
       placement="right"
       width={360}
       open={open}
@@ -42,7 +42,9 @@ export const KnowledgePanel: React.FC<Props> = ({
         renderItem={(item) => (
           <List.Item
             className={
-              item.id === activeId ? "jzzm-rev-kitem jzzm-rev-kitem--on" : "jzzm-rev-kitem"
+              item.id === activeId
+                ? "jzzm-rev-kitem jzzm-rev-kitem--on"
+                : "jzzm-rev-kitem"
             }
             onClick={() => onPick(item.id)}
             style={{ cursor: "pointer" }}
@@ -55,12 +57,14 @@ export const KnowledgePanel: React.FC<Props> = ({
       <div className="jzzm-rev-checklist">
         <Typography.Text strong>口述检查清单</Typography.Text>
         <ol>
-          <li>搜关键词（Q23 防抖 → Q17 cleanup → Q16 依赖）</li>
-          <li>翻页（Q22 ref 闭包 / 教学对照 stale）</li>
-          <li>新建订单（Q3/Q4 受控 + 非受控备注）</li>
-          <li>切换主题（Q20 Context value 稳定）</li>
-          <li>触发错误边界（Q8 类组件）</li>
-          <li>开教学对照：key 串台 / memo 失效 / stale 翻页</li>
+          <li>门禁 demo（Q28）→ 放行后操作列表</li>
+          <li>搜关键词（Q23 防抖 → Q17 abort → Q29/Q30）</li>
+          <li>翻页（Q22 ref / 教学 stale）</li>
+          <li>新建案例（Q3/Q4）· JatButton 删除（Q33/Q34）</li>
+          <li>Zustand 选中 / RTK-like 拉用户（Q31/Q32）</li>
+          <li>Tab 重面板 lazy（Q26）· 白名单（Q27）</li>
+          <li>主题 Context（Q20）· Error Boundary（Q8）</li>
+          <li>开教学对照复现 ≥3 坑</li>
         </ol>
       </div>
     </Drawer>

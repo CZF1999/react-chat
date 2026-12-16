@@ -43,6 +43,8 @@ interface ChatPanelProps {
   rateLimitHint?: string;
 }
 
+/** @interview Q10 | useShallow 缩小 Zustand 订阅切片，减少无关重渲 · react-interview-prep.md */
+/** @interview Q19 | 贵计算/稳定回调用 useMemo/useCallback；别每个函数都包 · react-interview-prep.md */
 const ChatPanel: React.FC<ChatPanelProps> = ({
   sendDisabled = false,
   rateLimitHint,
@@ -66,6 +68,7 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const [atBottom, setAtBottom] = useState(true);
   const [firstItemIndex, setFirstItemIndex] = useState(0);
+  /** @interview Q18 | useRef 拿 DOM/可变盒（virtuoso）；改 current 不触发渲染 · react-interview-prep.md */
   const virtuosoRef = useRef<VirtuosoHandle>(null);
 
   const allMessages = session?.messages ?? [];
@@ -251,7 +254,7 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
           <div className="sbsjjc-chat__empty">
             <p>⏳ 加载历史消息中...</p>
           </div>
-        ) : messages.length === 0 ? (
+        ) : messages.length === 0 ? ( // @interview Q7 | 空态分支：无消息时的条件渲染
           <div className="sbsjjc-chat__empty">
             <p>👋 从学习意图开始，或直接输入问题</p>
             <p className="sbsjjc-chat__empty-hint">
@@ -275,12 +278,13 @@ const ChatPanel: React.FC<ChatPanelProps> = ({
             </p>
           </div>
         ) : (
+          {/* @interview Q38 | 虚拟列表：只渲可视区；followOutput 贴底跟随 · react-interview-prep.md */}
           <Virtuoso
             key={activeSessionId}
             ref={virtuosoRef}
             data={messages}
             firstItemIndex={firstItemIndex}
-            followOutput={atBottom ? "smooth" : false}
+            followOutput={atBottom ? "smooth" : false} // @interview Q38 | 是否贴底跟随
             atBottomStateChange={setAtBottom}
             computeItemKey={(_index, msg: ChatMessage) => msg.id}
             itemContent={(_index, msg) => {

@@ -2,6 +2,8 @@ import { createSlice, createAsyncThunk } from '@reduxjs/toolkit'
 import { getUserInfoAPI } from '@/api/layout'
 import type { GetUserInfoParams, UserInfo } from '@/type/layout'
 
+/** @interview Q31 | 用户异步流水线用 RTK createAsyncThunk · react-interview-prep.md */
+/** @interview Q32 | 与 Zustand 分工：用户/配置放 RTK · react-interview-prep.md */
 interface UserState {
     userInfo: UserInfo | null;
     token: string;

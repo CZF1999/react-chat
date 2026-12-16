@@ -22,6 +22,7 @@ interface SessionItemProps {
   onStop: (id: string, e: React.MouseEvent) => void;
 }
 
+/** @interview Q24 | SessionItem memo：父列表更新时按 item 隔离 · react-interview-prep.md */
 const SessionItem = memo(function SessionItem({
   session,
   isActive,
@@ -135,6 +136,7 @@ interface SessionSidebarProps {
 const SessionSidebar: React.FC<SessionSidebarProps> = ({ onNavigate }) => {
   // 用 Zustand 默认的 Object.is 比较（稳定引用），不用 useShallow
   // React.memo(SessionItem) 负责按 item 阻止不必要的重渲染
+  /** @interview Q42 | memo 失效常见因：内联对象/函数、不稳定 children · react-interview-prep.md */
   const sessions = useChatStore((s) => s.sessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const sessionsCount = useChatStore((s) => s.sessions.length);
@@ -252,6 +254,7 @@ const SessionSidebar: React.FC<SessionSidebarProps> = ({ onNavigate }) => {
       </div>
 
       <div className="session-sidebar__list">
+        {/* @interview Q5 | 列表用稳定业务 id 作 key，避免 index 错位 · react-interview-prep.md */}
         {sessions.map((session) => (
           <SessionItem
             key={session.id}

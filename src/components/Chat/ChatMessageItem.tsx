@@ -5,6 +5,7 @@ import { ThinkingProcess } from "./ThinkingProcess";
 import { DataTableRenderer } from "./DataTableRenderer";
 import { DataChartRenderer } from "./DataChartRenderer";
 
+/** @interview Q3 | props 只读渲染单条消息；会话 state 在 useChatStore · react-interview-prep.md */
 interface ChatMessageItemProps {
   message: ChatMessage;
   /** 该消息是否为最后一条（用于显示继续按钮） */
@@ -66,6 +67,8 @@ const ContentBlockRenderer: React.FC<{ block: MessageContent; isLoading?: boolea
   }
 };
 
+/** @interview Q10 | memo 跳过无意义重渲；父频繁更新时配合稳定 props · react-interview-prep.md */
+/** @interview Q24 | 贵渲染子组件 + props 多数不变 → React.memo · react-interview-prep.md */
 export const ChatMessageItem: React.FC<ChatMessageItemProps> = React.memo(
   ({
     message,

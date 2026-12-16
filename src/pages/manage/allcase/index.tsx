@@ -5,6 +5,8 @@ import React, {
   useLayoutEffect,
 } from "react";
 
+/** @interview Q15 | useEffect 绘后异步；useLayoutEffect 绘前同步量 DOM · react-interview-prep.md */
+/** @interview Q19 | useCallback 稳定传给 memo 子；先定位重渲再优化 · react-interview-prep.md */
 function Parent() {
   const [count, setCount] = useState(0);
   const [text, setText] = useState("");

@@ -1,15 +1,17 @@
 import React, { useRef, useState } from "react";
-import { Button, Drawer, Form, Input, InputNumber, Select, Space } from "antd";
-import type { OrderStatus } from "../types";
+import { Button, Drawer, Input, InputNumber, Select, Space } from "antd";
+import type { TextAreaRef } from "antd/es/input/TextArea";
+import type { CaseStatus } from "../types";
 import { KnowledgeTag } from "./KnowledgeTag";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   onSubmit: (payload: {
-    productName: string;
+    title: string;
+    owner: string;
     amount: number;
-    status: OrderStatus;
+    status: CaseStatus;
     remark?: string;
   }) => void;
   annotate: boolean;
@@ -17,9 +19,10 @@ interface Props {
 }
 
 interface ControlledForm {
-  productName: string;
+  title: string;
+  owner: string;
   amount: number;
-  status: OrderStatus;
+  status: CaseStatus;
 }
 
 /** Q4：主体受控；备注用非受控 ref 对照 */
@@ -31,26 +34,27 @@ export const CreateDrawer: React.FC<Props> = ({
   onPickKnowledge,
 }) => {
   const [form, setForm] = useState<ControlledForm>({
-    productName: "",
+    title: "",
+    owner: "张三",
     amount: 99,
-    status: "pending",
+    status: "draft",
   });
-  const remarkRef = useRef<HTMLTextAreaElement | null>(null);
+  const remarkRef = useRef<TextAreaRef>(null);
 
   const patch = (partial: Partial<ControlledForm>) => {
     setForm((prev) => ({ ...prev, ...partial }));
   };
 
   const handleOk = () => {
-    if (!form.productName.trim()) return;
+    if (!form.title.trim()) return;
     onSubmit({
-      productName: form.productName.trim(),
-      amount: form.amount,
-      status: form.status,
-      remark: remarkRef.current?.value?.trim() || undefined,
+      ...form,
+      title: form.title.trim(),
+      remark: remarkRef.current?.resizableTextArea?.textArea.value || undefined,
     });
-    setForm({ productName: "", amount: 99, status: "pending" });
-    if (remarkRef.current) remarkRef.current.value = "";
+    setForm({ title: "", owner: "张三", amount: 99, status: "draft" });
+    const ta = remarkRef.current?.resizableTextArea?.textArea;
+    if (ta) ta.value = "";
     onClose();
   };
 
@@ -58,10 +62,10 @@ export const CreateDrawer: React.FC<Props> = ({
     <Drawer
       title={
         <span>
-          新建订单
+          新建案例
           <KnowledgeTag
             visible={annotate}
-            ids={["Q3", "Q4", "Q21"]}
+            ids={["Q4", "Q21"]}
             onPick={onPickKnowledge}
           />
         </span>
@@ -69,59 +73,55 @@ export const CreateDrawer: React.FC<Props> = ({
       open={open}
       onClose={onClose}
       width={400}
-      destroyOnClose={false}
-      extra={
-        <Space>
-          <Button onClick={onClose}>取消</Button>
-          <Button type="primary" onClick={handleOk}>
-            提交
-          </Button>
-        </Space>
-      }
+      destroyOnClose
     >
-      <Form layout="vertical">
-        <Form.Item label="商品名（受控）" required>
+      <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <label>
+          标题（受控）
           <Input
-            value={form.productName}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-              patch({ productName: e.target.value })
-            }
+            value={form.title}
+            onChange={(e) => patch({ title: e.target.value })}
+            placeholder="案例标题"
           />
-        </Form.Item>
-        <Form.Item label="金额（受控）">
+        </label>
+        <label>
+          负责人（受控）
+          <Input
+            value={form.owner}
+            onChange={(e) => patch({ owner: e.target.value })}
+          />
+        </label>
+        <label>
+          估算金额（受控）
           <InputNumber
             style={{ width: "100%" }}
-            min={1}
+            min={0}
             value={form.amount}
             onChange={(v) => patch({ amount: Number(v) || 0 })}
           />
-        </Form.Item>
-        <Form.Item label="状态（受控）">
+        </label>
+        <label>
+          状态（受控）
           <Select
+            style={{ width: "100%" }}
             value={form.status}
-            onChange={(v) => patch({ status: v as OrderStatus })}
+            onChange={(status) => patch({ status })}
             options={[
-              { value: "pending", label: "待支付" },
-              { value: "paid", label: "已支付" },
-              { value: "shipped", label: "已发货" },
-              { value: "cancelled", label: "已取消" },
+              { value: "draft", label: "草稿" },
+              { value: "review", label: "评审中" },
+              { value: "published", label: "已发布" },
+              { value: "archived", label: "已归档" },
             ]}
           />
-        </Form.Item>
-        <Form.Item
-          label="备注（非受控 defaultValue + ref）"
-          extra="提交时从 ref 读取，不进 React state"
-        >
-          <textarea
-            ref={remarkRef}
-            className="ant-input"
-            defaultValue=""
-            rows={3}
-            placeholder="非受控字段"
-            style={{ width: "100%", padding: 8 }}
-          />
-        </Form.Item>
-      </Form>
+        </label>
+        <label>
+          备注（非受控 ref）
+          <Input.TextArea ref={remarkRef} rows={3} placeholder="不进受控 state" />
+        </label>
+        <Button type="primary" block onClick={handleOk}>
+          提交
+        </Button>
+      </Space>
     </Drawer>
   );
 };

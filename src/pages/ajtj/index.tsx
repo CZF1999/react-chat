@@ -3,6 +3,7 @@ import { useState } from "react";
 // 导入抽离的 Context
 import { ThemeContext } from "./themeContext";
 import useConfigStore from "@/store/useConfigStore";
+/** @interview Q20 | Provider value 引用变 → 全体消费者重渲 · react-interview-prep.md */
 function GrandParent() {
   const [theme, setTheme] = useState("light");
   const [fontSize] = useState(16);

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { consumeChatSSE, rebuildBlockIdMap } from './consumeChatSSE';
 import type { MessageContent } from '@/types/chat';
 
+/** @interview Q50 | SSE 解析单测：贴期望/实际，先定位再改 · react-interview-prep.md */
 describe('rebuildBlockIdMap', () => {
   it('为已有 table/chart 建立 resume 用下标映射', () => {
     const blocks: MessageContent[] = [

@@ -1,5 +1,6 @@
 import React, { useState, useRef } from "react";
 
+/** @interview Q4 | 受控 value+onChange；非受控 defaultValue+ref；file 常用非受控 · react-interview-prep.md */
 function ControlledInput() {
   const inputRef = useRef<HTMLInputElement>(null);
   const uploadRef = useRef<HTMLInputElement>(null);

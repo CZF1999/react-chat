@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/types/chat';
 
+/** @interview Q46 | 消息树/分支：可见路径与版本切换，纯函数易测 · react-interview-prep.md */
 /** 从叶子沿 parentId 回溯到根，再 reverse 得到当前展示路径 */
 export function getActivePath(
   all: ChatMessage[],

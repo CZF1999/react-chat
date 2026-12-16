@@ -24,6 +24,9 @@ import RagDocsPage from "../pages/RagDocsPage";
  * RAG 案例内嵌壳：挂在 CMS Layout 内容区，不抢外层整站布局。
  * 子路由：/rag/chat、/rag/docs
  */
+/** @interview Q25 | features 域内聚：页面+组件+api；pages 薄编排 · react-interview-prep.md */
+/** @interview Q36 | 复杂功能用 feature 目录收拢，避免上帝页面 · react-interview-prep.md */
+/** @interview Q48 | 相对 pages 散落：改动内聚、嵌套路由清晰 · react-interview-prep.md */
 export default function RagShell() {
   const location = useLocation();
   const {

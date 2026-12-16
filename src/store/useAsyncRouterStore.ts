@@ -2,6 +2,8 @@ import { create } from 'zustand'
 import { getAsyncRouterAPI } from '@/api/layout'
 import { devtools } from 'zustand/middleware'
 import type { GetAsyncRouterParams, RouterItem } from '@/type/layout'
+
+/** @interview Q27 | 登录后拉菜单树 → Layout/DynamicRoutes 消费 · react-interview-prep.md */
 interface AsyncRouterStore {
     asyncRouter: RouterItem[];
     setAsyncRouter: (asyncRouter: RouterItem[]) => void;

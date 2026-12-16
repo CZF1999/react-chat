@@ -1,5 +1,6 @@
 // ==================== 思考阶段 ====================
 
+/** @interview Q12 | API/领域类型：少用 any，消息/会话结构显式建模 · react-interview-prep.md */
 export type ThinkingStageType =
   | 'analyzing'    // 分析问题
   | 'searching'    // 检索数据

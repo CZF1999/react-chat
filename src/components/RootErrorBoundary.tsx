@@ -10,6 +10,8 @@ interface State {
   error: Error | null;
 }
 
+/** @interview Q8 | Error Boundary 仍常用 class；业务页几乎全是函数组件 · react-interview-prep.md */
+/** @interview Q40 | 能捕渲染期错误；事件/异步需另处理 · react-interview-prep.md */
 export class RootErrorBoundary extends Component<Props, State> {
   constructor(props: Props) {
     super(props);

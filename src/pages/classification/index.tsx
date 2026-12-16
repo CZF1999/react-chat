@@ -23,6 +23,8 @@ import type { GetAjglListParams, AjglListItem } from "@/type/classification";
 //   };
 // };
 
+/** @interview Q6 | 合成事件：表单 onChange / 按钮 onClick · react-interview-prep.md */
+/** @interview Q29 | Form+Table 列表页：搜索、分页、loading · react-interview-prep.md */
 const Classification = () => {
   const [form] = Form.useForm();
   const {

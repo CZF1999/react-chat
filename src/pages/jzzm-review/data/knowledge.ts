@@ -5,7 +5,7 @@ export interface KnowledgeItem {
   areas: string[];
 }
 
-/** Q1–Q24 口述浓缩，供 KnowledgePanel 使用 */
+/** Q1–Q36 口述浓缩，供 KnowledgePanel 使用 */
 export const KNOWLEDGE: KnowledgeItem[] = [
   {
     id: "Q1",
@@ -150,5 +150,77 @@ export const KNOWLEDGE: KnowledgeItem[] = [
     title: "React.memo",
     oral: "渲染贵且 props 多不变时用 memo；每次新对象/新函数会使 memo 失效。",
     areas: ["stats", "table"],
+  },
+  {
+    id: "Q25",
+    title: "分层",
+    oral: "pages 薄编排；components 通用 UI；features 业务内聚；hooks/store/api 横切。页面薄、业务内聚、API 与 UI 解耦。",
+    areas: ["arch"],
+  },
+  {
+    id: "Q26",
+    title: "懒加载",
+    oral: "React.lazy + Suspense 砍首包；Loading 占位；失败兜底防白屏。",
+    areas: ["tabs"],
+  },
+  {
+    id: "Q27",
+    title: "动态路由",
+    oral: "菜单 path 映射本地白名单组件；禁止任意字符串当路由，防注入与 404 失控。",
+    areas: ["tabs"],
+  },
+  {
+    id: "Q28",
+    title: "鉴权",
+    oral: "URL token 落 localStorage 后 replace 清 query；无 token 门禁；本页用 demo 门禁不踢整站。",
+    areas: ["auth"],
+  },
+  {
+    id: "Q29",
+    title: "列表套路",
+    oral: "筛选 + 分页 + loading + abort 竞态；快速改条件要取消旧请求。",
+    areas: ["table", "filter"],
+  },
+  {
+    id: "Q30",
+    title: "useTablePage",
+    oral: "统一 loading/dataSource/pagination；searchParamsRef 缓存条件，翻页不丢、少闭包坑。",
+    areas: ["table"],
+  },
+  {
+    id: "Q31",
+    title: "状态选型",
+    oral: "单组件 state；跨层低频 Context；客户端跨页 Zustand；强规范异步 RTK；服务端缓存用 Query。",
+    areas: ["store"],
+  },
+  {
+    id: "Q32",
+    title: "双 store",
+    oral: "演进可并存；高频局部 Zustand，规范异步 RTK；按状态类型收敛，防双写。",
+    areas: ["store"],
+  },
+  {
+    id: "Q33",
+    title: "antd 封装",
+    oral: "重复三次再抽；统一确认/loading/权限；透传 …rest 不堵死扩展。",
+    areas: ["toolbar", "table"],
+  },
+  {
+    id: "Q34",
+    title: "交互反馈",
+    oral: "加载、结果提示、二次确认、空态、防重复提交——中后台反馈标配。",
+    areas: ["table", "toolbar"],
+  },
+  {
+    id: "Q35",
+    title: "工程化",
+    oral: "Vite 快+拆包；ESLint/TS/别名；Vitest 与 Error Boundary 保底。",
+    areas: ["arch"],
+  },
+  {
+    id: "Q36",
+    title: "可维护",
+    oral: "单一职责；容器/展示分离；配置驱动列与表单项；复杂域收进 feature。",
+    areas: ["table", "arch"],
   },
 ];

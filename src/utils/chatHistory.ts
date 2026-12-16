@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/types/chat';
 
+/** @interview Q46 | 历史与分支解耦：分叉场景传 getActivePath 结果 · react-interview-prep.md */
 /** 发给 DeepSeek 的多轮历史条数上限（不含当前 user 消息） */
 export const CHAT_HISTORY_LIMIT = 20;
 

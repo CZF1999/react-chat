@@ -1,31 +1,40 @@
-export type OrderStatus = "pending" | "paid" | "shipped" | "cancelled";
+export type CaseStatus = "draft" | "review" | "published" | "archived";
 
-export interface Order {
+export interface CaseItem {
   id: string;
-  productName: string;
+  title: string;
+  owner: string;
   amount: number;
-  status: OrderStatus;
+  status: CaseStatus;
   createdAt: string;
   remark?: string;
 }
 
 export interface SearchParams {
   keyword?: string;
-  status?: OrderStatus | "";
+  status?: CaseStatus | "";
   pageNum?: number;
   pageSize?: number;
 }
 
-export interface OrdersResponse {
-  list: Order[];
+export interface CasesResponse {
+  list: CaseItem[];
   total: number;
 }
 
 export type TeachMode = {
-  /** 用 index 当 key，演示串台 */
+  /** Q5：用 index 当 key */
   badKey: boolean;
-  /** 给 memo 子传入每次新建的对象/函数 */
+  /** Q19/Q24：不稳定 props 使 memo 失效 */
   unstableProps: boolean;
-  /** 翻页时用闭包旧搜索条件，不用 ref */
+  /** Q22：翻页用冻结旧搜索 */
   stalePaging: boolean;
+  /** Q27：动态菜单允许未登记 path */
+  allowAnyPath: boolean;
+  /** Q29：列表请求不 abort */
+  noAbort: boolean;
+  /** Q31/Q32：选中同时写 Zustand 与本地 state */
+  dualWriteSelect: boolean;
 };
+
+export type WorkbenchTab = "list" | "heavy" | string;

@@ -1,7 +1,7 @@
-import React, { forwardRef, useImperativeHandle, useRef } from "react";
+import { forwardRef, useImperativeHandle, useRef } from "react";
 import { Button, Input, Select, Space } from "antd";
 import type { InputRef } from "antd/es/input";
-import type { OrderStatus } from "../types";
+import type { CaseStatus } from "../types";
 import { KnowledgeTag } from "./KnowledgeTag";
 
 export interface FilterBarHandle {
@@ -10,10 +10,10 @@ export interface FilterBarHandle {
 
 interface Props {
   keyword: string;
-  status: OrderStatus | "";
+  status: CaseStatus | "";
   debouncedKeyword: string;
   onKeywordChange: (v: string) => void;
-  onStatusChange: (v: OrderStatus | "") => void;
+  onStatusChange: (v: CaseStatus | "") => void;
   onReset: () => void;
   annotate: boolean;
   onPickKnowledge: (id: string) => void;
@@ -42,42 +42,39 @@ export const FilterBar = forwardRef<FilterBarHandle, Props>(
     return (
       <div className="jzzm-rev-card jzzm-rev-hotspot" data-area="filter">
         <div className="jzzm-rev-card__head">
-          <span>筛选栏（受控 + 防抖）</span>
+          <span>
+            筛选（防抖后: {debouncedKeyword || "空"}）
+          </span>
           <KnowledgeTag
             visible={annotate}
-            ids={["Q3", "Q4", "Q16", "Q17", "Q18", "Q21", "Q23"]}
+            ids={["Q3", "Q4", "Q16", "Q17", "Q18", "Q21", "Q23", "Q29"]}
             onPick={onPickKnowledge}
           />
         </div>
         <Space wrap>
           <Input
             ref={inputRef}
-            style={{ width: 220 }}
             allowClear
-            placeholder="商品名 / 订单号"
+            style={{ width: 220 }}
+            placeholder="标题 / 编号 / 负责人"
             value={keyword}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-              onKeywordChange(e.target.value)
-            }
+            onChange={(e) => onKeywordChange(e.target.value)}
           />
           <Select
-            style={{ width: 140 }}
             allowClear
+            style={{ width: 140 }}
             placeholder="状态"
             value={status || undefined}
-            onChange={(v) => onStatusChange((v as OrderStatus) || "")}
+            onChange={(v) => onStatusChange((v as CaseStatus) || "")}
             options={[
-              { value: "pending", label: "待支付" },
-              { value: "paid", label: "已支付" },
-              { value: "shipped", label: "已发货" },
-              { value: "cancelled", label: "已取消" },
+              { value: "draft", label: "草稿" },
+              { value: "review", label: "评审中" },
+              { value: "published", label: "已发布" },
+              { value: "archived", label: "已归档" },
             ]}
           />
           <Button onClick={onReset}>重置</Button>
         </Space>
-        <div className="jzzm-rev-muted" style={{ marginTop: 8 }}>
-          即时：{keyword || "（空）"} → 防抖后：{debouncedKeyword || "（空）"}
-        </div>
       </div>
     );
   },
